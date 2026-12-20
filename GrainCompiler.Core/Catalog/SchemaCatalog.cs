@@ -117,13 +117,15 @@ namespace GrainCompiler.Core.Catalog
             // Problem 16: jedna kolona tipa tačno INTEGER u PK-u je alias za rowid — SQLite za nju
             // javlja notnull = 0, ali ona ne može biti NULL.
             var hasRowidAlias = pkColumns.Count == 1
-                && string.Equals(pkColumns[0].Type, "INTEGER", StringComparison.OrdinalIgnoreCase);
+                && string.Equals(pkColumns[0].Type, "INTEGER", StringComparison.OrdinalIgnoreCase)
+                && !HasPrimaryKeyIndex(connection, tableName);
 
             var columns = raw
                 .Select(c => new ColumnInfo(
                     c.Name,
                     c.Type,
-                    IsNullable: !(c.NotNull || (hasRowidAlias && c.Pk > 0))))
+                    IsNullable: !(c.NotNull || (hasRowidAlias && c.Pk > 0)),
+                    HasBinaryCollation: ReadCollation(connection, tableName, c.Name) == "BINARY"))
                 .ToList();
 
             return (columns, pkColumns.Select(c => c.Name).ToList());
@@ -238,6 +240,25 @@ namespace GrainCompiler.Core.Catalog
             }
 
             return result;
+        }
+        // Pravi alias za rowid nema poseban indeks. "INTEGER PRIMARY KEY DESC" ga ima, i dozvoljava NULL.
+        private static bool HasPrimaryKeyIndex(SqliteConnection connection, string tableName)
+        {
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = $"PRAGMA index_list({Quote(tableName)})";
+            using var reader = cmd.ExecuteReader();
+            var iOrigin = reader.GetOrdinal("origin");
+            while (reader.Read())
+                if (reader.GetString(iOrigin) == "pk") return true;
+            return false;
+        }
+
+        // Nijedna PRAGMA ne vraća kolaciju kolone, pa se pita sam SQLite.
+        private static string ReadCollation(SqliteConnection connection, string tableName, string columnName)
+        {
+            var code = SQLitePCL.raw.sqlite3_table_column_metadata(connection.Handle, "main", tableName, columnName,
+                out _, out var collation, out _, out _, out _);
+            return code == SQLitePCL.raw.SQLITE_OK ? collation.ToUpperInvariant() : "?";   // "?" = ne znamo => oprezno
         }
     }
 }

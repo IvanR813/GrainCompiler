@@ -11,11 +11,11 @@ namespace GrainCompiler.Tests.Semantics;
 // RUNDA 2 (Korak 6): detekcija hazarda + problem 5 (tiho preskakanje).
 public class HazardDetectorTests
 {
-    private static IReadOnlyList<HazardFinding> Detect(SchemaCatalog catalog, RelNode plan) =>
-        new HazardDetector().Detect(plan, new GrainAnalyzer(catalog));
+    private static IReadOnlyList<AggregateVerdict> Detect(SchemaCatalog catalog, RelNode plan) =>
+        new HazardDetector().Detect(plan, catalog).Where(v => v.Kind != VerdictKind.Safe).ToList();
 
-    private static string[] BranchNames(HazardFinding finding) =>
-        finding.UnrelatedBranches.Select(u => u.Alias ?? u.TableName).ToArray();
+    private static string[] BranchNames(AggregateVerdict finding) =>
+        finding.MultipliedBy.ToArray();
 
     // ---- "Gotovo kad" iz uputstva (Korak 6) ----
 
@@ -36,7 +36,7 @@ public class HazardDetectorTests
         // NAPOMENA: uputstvo kaže "tačno jedan Hazard", ali OBA SUM-a su ugrožena:
         // orders.amount množe uplate, a payments.amount množe porudžbine. Nalaz je po agregatu.
         Assert.Equal(2, findings.Count);
-        Assert.All(findings, f => Assert.Equal(HazardFindingKind.FanOut, f.Kind));
+        Assert.All(findings, f => Assert.Equal(VerdictKind.FanOut, f.Kind));
 
         var byMeasureTable = findings.ToDictionary(f => ((ColumnRef)f.Aggregate.Argument!).Table!);
         Assert.Equal(new[] { "payments" }, BranchNames(byMeasureTable["orders"]));
@@ -82,7 +82,7 @@ public class HazardDetectorTests
 
         var finding = Assert.Single(Detect(CustomerCatalog(), plan));
 
-        Assert.Equal(HazardFindingKind.FanOut, finding.Kind);
+        Assert.Equal(VerdictKind.FanOut, finding.Kind);
         Assert.Equal(new[] { "o" }, BranchNames(finding));
     }
 
@@ -172,20 +172,22 @@ public class HazardDetectorTests
     // ---- Problem 5: nikad tiho "bezbedno" ----
 
     [Fact]
-    public void UnqualifiedColumn_IsUnknown_NotSilentlySkipped()
+    public void AmbiguousUnqualifiedColumn_IsUnknown_NotSilentlySkipped()
     {
+        // amount postoji i u orders i u payments
         var plan = BuildPlan(
             """
             SELECT customer.id, SUM(amount)
             FROM customer
             JOIN orders ON orders.customer_id = customer.id
+            JOIN payments ON payments.customer_id = customer.id
             GROUP BY customer.id
             """);
 
         var finding = Assert.Single(Detect(CustomerCatalog(), plan));
 
-        Assert.Equal(HazardFindingKind.Unknown, finding.Kind);
-        Assert.Empty(finding.UnrelatedBranches);
+        Assert.Equal(VerdictKind.Unknown, finding.Kind);
+        Assert.Empty(finding.MultipliedBy);
     }
 
     [Fact]
@@ -196,7 +198,7 @@ public class HazardDetectorTests
 
         var finding = Assert.Single(Detect(CustomerCatalog(), plan));
 
-        Assert.Equal(HazardFindingKind.Unknown, finding.Kind);
+        Assert.Equal(VerdictKind.Unknown, finding.Kind);
     }
 
     // ---- Otporni agregati i prazni slučajevi ----

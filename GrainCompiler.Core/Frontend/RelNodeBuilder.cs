@@ -3,6 +3,8 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
+using SqlParser;
 using SqlParser.Ast;
 using GrainCompiler.Core.Ir;
 
@@ -38,9 +40,9 @@ namespace GrainCompiler.Core.Frontend
                 ("OFFSET", select.Query.Offset),
                 ("FETCH", select.Query.Fetch)
             });
-            if (sqlSelect.From.Count != 1)
+            if (sqlSelect.From is not { Count: 1 })
             {
-                throw new NotSupportedException($"Očekivana tačno jedna FROM stavka, dobijeno: {sqlSelect.From.Count}");
+                throw new NotSupportedException($"Očekivana tačno jedna FROM stavka, dobijeno: {sqlSelect.From?.Count ?? 0}");
             }
 
             var fromItem = sqlSelect.From[0];
@@ -66,7 +68,7 @@ namespace GrainCompiler.Core.Frontend
                 plan = new FilterNode
                 {
                     Input = plan,
-                    Predicate = BuildExpr(sqlSelect.Selection)
+                    Predicate = BuildPredicate(sqlSelect.Selection)
                 };
             }
 
@@ -157,12 +159,12 @@ namespace GrainCompiler.Core.Frontend
         private static JoinNode BuildJoin(RelNode left, Join join)
         {
             if (join.Relation is not TableFactor.Table table)
-                throw new NotSupportedException($"JOIN mora biti nad prostom tabelom, dobijeno: {join.Relation.GetType().Name}");
+                throw new NotSupportedException($"JOIN mora biti nad prostom tabelom, dobijeno: {join.Relation?.GetType().Name}");
 
             RelNode right = BuildScan(table);
 
             if (join.JoinOperator is not JoinOperator.Inner innerJoin)
-                throw new NotSupportedException($"Podržan je samo INNER JOIN za sada, dobijeno: {join.JoinOperator.GetType().Name}");
+                throw new NotSupportedException($"Podržan je samo INNER JOIN za sada, dobijeno: {join.JoinOperator?.GetType().Name}");
 
             if (innerJoin.JoinConstraint is not JoinConstraint.On onConstraint)
                 throw new NotSupportedException($"Podržan je samo ON uslov, dobijeno: {innerJoin.JoinConstraint.GetType().Name}");
@@ -172,9 +174,33 @@ namespace GrainCompiler.Core.Frontend
                 Left = left,
                 Right = right,
                 Kind = JoinKind.Inner,
-                On = BuildExpr(onConstraint.Expression)
+                On = BuildPredicate(onConstraint.Expression)
             };
         }
+
+        private static Expr BuildPredicate(Expression expression)
+        {
+            switch (expression)
+            {
+                case Expression.Nested nested:
+                    return BuildPredicate(nested.Expression);
+                case Expression.BinaryOp { Op: BinaryOperator.And } and:
+                    return new Conjunction { Items = [BuildPredicate(and.Left), BuildPredicate(and.Right)] };
+                case Expression.BinaryOp { Op: BinaryOperator.Eq, Left: var l, Right: var r } when IsSimple(l) && IsSimple(r):
+                    return new Comparison { Left = BuildExpr(l), Op = "=", Right = BuildExpr(r) };
+                default:
+                    // Podupit može imati svoj agregat koji ne proveravamo, pa ne sme tiho da prođe. Provera je
+                    // namerno gruba: i tekst 'select' u stringu odbija upit, ali to je glasno i bezopasno.
+                    var sql = expression.ToSql();
+                    if (Regex.IsMatch(sql, @"\bSELECT\b", RegexOptions.IgnoreCase))
+                        throw new NotSupportedException($"Podupit u WHERE/ON uslovu nije podržan: {sql}");
+                    return new OpaquePredicate { Sql = sql };
+            }
+        }
+
+        private static bool IsSimple(Expression e) =>
+            e is Expression.Identifier or Expression.CompoundIdentifier
+              or Expression.LiteralValue { Value: Value.Number or Value.SingleQuotedString };
 
         private static Expr BuildExpr(Expression expression)
         {
@@ -195,6 +221,7 @@ namespace GrainCompiler.Core.Frontend
                 // isključuje separator hiljada.
                 Expression.LiteralValue { Value: SqlParser.Ast.Value.Number number } =>
                     new Literal { Value = double.Parse(number.Value, NumberStyles.Float, CultureInfo.InvariantCulture) },
+                Expression.LiteralValue { Value: Value.SingleQuotedString text } => new Literal { Value = text.Value },
                 Expression.BinaryOp binaryOp => new Comparison
                 {
                     Left = BuildExpr(binaryOp.Left),

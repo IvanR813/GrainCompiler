@@ -1,89 +1,71 @@
-﻿using GrainCompiler.Core.Ir;
+﻿using GrainCompiler.Core.Catalog;
+using GrainCompiler.Core.Ir;
 using System;
 using System.Collections.Generic;
 using System.Text;
 
 namespace GrainCompiler.Core.Semantics
 {
-    public enum HazardFindingKind
+    public enum VerdictKind
     {
-        /// <summary>Mera se umnožava jednom ili više nezavisnih Many grana.</summary>
+        /// <summary>Dokazano: red mere se u svojoj grupi pojavljuje najviše jednom (ili agregat nije osetljiv).</summary>
+        Safe,
+
+        /// <summary>Bar jedna tabela može da ponovi red mere unutar iste grupe.</summary>
         FanOut,
 
-        /// <summary>
-        /// Ne možemo da odredimo mernu jedinicu (npr. kolona bez prefiksa, COUNT(*)).
-        /// Nikad se ne tumači kao "bezbedno" (§4.2).
-        /// </summary>
+        /// <summary>Ne zna se šta je mera. Nikad se ne tumači kao bezbedno (§4.2).</summary>
         Unknown
     }
 
-    /// <param name="UnrelatedBranches">Jedinice grain-a koje umnožavaju red mere (prazno za Unknown).</param>
-    public sealed record HazardFinding(
+    /// <param name="MultipliedBy">Aliasi tabela koje mogu da ponove red mere (prazno osim za FanOut).</param>
+    /// <param name="Steps">Koraci dokaza, redom kojim su tabele postale određene (za Explain).</param>
+    public sealed record AggregateVerdict(
         AggregateExpr Aggregate,
-        HazardFindingKind Kind,
-        IReadOnlyList<GrainUnit> UnrelatedBranches,
+        VerdictKind Kind,
+        IReadOnlyList<string> MultipliedBy,
+        IReadOnlyList<DerivationStep> Steps,
         string Explanation);
 
     public sealed class HazardDetector
     {
-        /// Svi nalazi za sve AggregateNode-ove u planu (prolazi kroz ceo plan).
-        public IReadOnlyList<HazardFinding> Detect(RelNode plan, GrainAnalyzer analyzer)
+        /// Tačno jedna presuda za SVAKI agregat u planu, i za bezbedne.
+        public IReadOnlyList<AggregateVerdict> Detect(RelNode plan, SchemaCatalog catalog)
         {
-            var findings = new List<HazardFinding>();
+            var verdicts = new List<AggregateVerdict>();
             foreach (var agg in FindAggregates(plan))
-                findings.AddRange(Check(agg, analyzer.Analyze(agg.Input), analyzer));
-            return findings;
-        }
-
-        /// Nalazi za jedan AggregateNode. Vraća SAMO problematične agregate
-        /// (FanOut ili Unknown); bezbedni i otporni se ne pojavljuju. Jedan nalaz po agregatu.
-        public IReadOnlyList<HazardFinding> Check(AggregateNode agg, GrainDescriptor inputGrain, GrainAnalyzer analyzer)
-        {
-            var findings = new List<HazardFinding>();
-
-            foreach (var aggregate in agg.Aggregates)
             {
-                if (!AggregateSensitivity.IsDuplicationSensitive(aggregate.Kind, aggregate.Distinct)) continue;
-
-                // Problem 5: nikad tiho "continue" — ne znamo = Unknown, ne "bezbedno".
-                if (aggregate.Argument is not ColumnRef column)
-                {
-                    findings.Add(Unknown(aggregate,
-                        "agregat nema prostu kolonu kao argument (npr. COUNT(*) ili izraz) — mera se ne može odrediti"));
-                    continue;
-                }
-
-                if (column.Table is null)
-                {
-                    findings.Add(Unknown(aggregate,
-                        $"kolona '{column.Column}' nema prefiks tabele — ne zna se kojoj tabeli pripada"));
-                    continue;
-                }
-
-                if (!analyzer.TryGetUnit(column.Table, out var measureUnit))
-                {
-                    findings.Add(Unknown(aggregate,
-                        $"alias '{column.Table}' nije poznat analyzer-u"));
-                    continue;
-                }
-
-                var unrelated = inputGrain.UnrelatedTo(measureUnit).ToList();
-                if (unrelated.Count > 0)
-                {
-                    var names = string.Join(", ", unrelated.Select(u => u.Alias ?? u.TableName));
-                    findings.Add(new HazardFinding(
-                        aggregate,
-                        HazardFindingKind.FanOut,
-                        unrelated,
-                        $"{column.Table}.{column.Column} se umnožava jer grain sadrži i: {names}"));
-                }
+                var facts = QueryFacts.From(agg.Input, catalog);
+                foreach (var aggregate in agg.Aggregates)
+                    verdicts.Add(Check(aggregate, agg.GroupKeys, facts));
             }
-
-            return findings;
+            return verdicts;
         }
 
-        private static HazardFinding Unknown(AggregateExpr aggregate, string reason) =>
-            new(aggregate, HazardFindingKind.Unknown, [], reason);
+        private static AggregateVerdict Check(AggregateExpr aggregate, IReadOnlyList<Expr> groupKeys, QueryFacts facts)
+        {
+            if (!AggregateSensitivity.IsDuplicationSensitive(aggregate.Kind, aggregate.Distinct))
+                return new(aggregate, VerdictKind.Safe, [], [], "agregat nije osetljiv na dupliranje redova");
+
+            if (aggregate.Argument is not ColumnRef argument)
+                return Unknown(aggregate, "argument nije prosta kolona, pa se mera ne može odrediti");
+            if (facts.Resolve(argument) is not { Table: { } measure } column)
+                return Unknown(aggregate, $"kolona '{argument.Column}' ne postoji ili je dvosmislena");
+
+            // Ključ koji ne umemo da razrešimo se izostavlja: manje poznatih kolona = oprezniji zaključak.
+            var keys = groupKeys.OfType<ColumnRef>().Select(facts.Resolve).OfType<ColumnRef>();
+            var rows = new RowDetermination(facts, measure, keys);
+            var multipliedBy = rows.Undetermined.ToList();
+
+            return multipliedBy.Count == 0
+                ? new(aggregate, VerdictKind.Safe, [], rows.Steps,
+                      $"svaki red tabele '{measure}' ulazi u svoju grupu najviše jednom")
+                : new(aggregate, VerdictKind.FanOut, multipliedBy, rows.Steps,
+                      $"{measure}.{column.Column} može da se ponovi zbog: {string.Join(", ", multipliedBy)}");
+        }
+
+        private static AggregateVerdict Unknown(AggregateExpr aggregate, string reason) =>
+            new(aggregate, VerdictKind.Unknown, [], [], reason);
 
         private static IEnumerable<AggregateNode> FindAggregates(RelNode node)
         {

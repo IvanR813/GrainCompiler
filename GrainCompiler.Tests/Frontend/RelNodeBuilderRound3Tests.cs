@@ -147,10 +147,10 @@ public class BuilderToHazardTests
             GROUP BY customer.id
             """);
 
-        var findings = new HazardDetector().Detect(plan, new GrainAnalyzer(CustomerCatalog()));
+        var findings = new HazardDetector().Detect(plan, CustomerCatalog());
 
         Assert.Equal(2, findings.Count);
-        Assert.All(findings, f => Assert.Equal(HazardFindingKind.FanOut, f.Kind));
+        Assert.All(findings, f => Assert.Equal(VerdictKind.FanOut, f.Kind));
     }
 
     [Fact]
@@ -164,9 +164,9 @@ public class BuilderToHazardTests
             JOIN payments ON payments.customer_id = customer.id
             """);
 
-        var findings = new HazardDetector().Detect(plan, new GrainAnalyzer(CustomerCatalog()));
+        var findings = new HazardDetector().Detect(plan, CustomerCatalog());
 
         Assert.Equal(2, findings.Count);
-        Assert.All(findings, f => Assert.Equal(HazardFindingKind.FanOut, f.Kind));
+        Assert.All(findings, f => Assert.Equal(VerdictKind.FanOut, f.Kind));
     }
 }

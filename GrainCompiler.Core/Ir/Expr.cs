@@ -26,6 +26,16 @@ namespace GrainCompiler.Core.Ir
         public required Expr Right { get; init; }
     }
 
+    public sealed class Conjunction : Expr
+    {
+        public required IReadOnlyList<Expr> Items { get; init; }
+    }
+
+    public sealed class OpaquePredicate : Expr
+    {
+        public required string Sql { get; init; }
+    }
+
     public sealed class InList : Expr
     {
         public required Expr Target { get; init; }

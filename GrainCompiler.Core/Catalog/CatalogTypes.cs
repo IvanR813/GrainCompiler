@@ -9,7 +9,27 @@ namespace GrainCompiler.Core.Catalog
     /// iskažu složeni ključ — za PRIMARY KEY (a, b) bi obe kolone ispale "unique" same za sebe, što je
     /// opasan smer greške. Jedinstvenost se sad pita preko TableInfo.IsUniqueOn(skup kolona).
     /// </summary>
-    public sealed record ColumnInfo(string Name, string SqlType, bool IsNullable);
+    /// <param name="HasBinaryCollation">
+    /// false za npr. COLLATE NOCASE: tada 'x' = 'X', pa jednakost ne određuje tačno jednu vrednost.
+    /// </param>
+    public sealed record ColumnInfo(string Name, string SqlType, bool IsNullable, bool HasBinaryCollation = true)
+    {
+        /// Kako SQLite poredi kolonu. Kad se grupe razlikuju (npr. INTEGER = TEXT), SQLite pretvara
+        /// vrednosti, pa broj 1 odgovara i tekstu '1' i tekstu '01'.
+        public ComparisonGroup ComparisonGroup
+        {
+            get
+            {
+                var type = SqlType.ToUpperInvariant();   // redosled pravila je iz SQLite dokumentacije
+                if (type.Contains("INT")) return ComparisonGroup.Number;
+                if (type.Contains("CHAR") || type.Contains("CLOB") || type.Contains("TEXT")) return ComparisonGroup.Text;
+                if (type.Contains("BLOB") || type.Length == 0) return ComparisonGroup.Raw;
+                return ComparisonGroup.Number;
+            }
+        }
+    }
+
+    public enum ComparisonGroup { Number, Text, Raw }
 
     public enum KeyKind { PrimaryKey, Unique }
 
