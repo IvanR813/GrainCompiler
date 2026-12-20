@@ -1,0 +1,247 @@
+﻿using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using SqlParser.Ast;
+using GrainCompiler.Core.Ir;
+
+namespace GrainCompiler.Core.Frontend
+{
+    public sealed partial class RelNodeBuilder
+    {
+        public RelNode Build(Statement statement)
+        {
+            if (statement is not Statement.Select select)
+                throw new NotSupportedException($"Podržan je samo SELECT, dobijeno: {statement.GetType().Name}");
+
+            if (select.Query.Body is not SetExpression.SelectExpression selectExpression)
+                throw new NotSupportedException($"Podržan je samo SELECT (bez UNION/INTERSECT), dobijeno: {select.Query.Body.GetType().Name}");
+
+            var sqlSelect = selectExpression.Select;
+
+            // Problem 12: PRVO — pre bilo čega što gradi plan. Klauza koju ne čitamo ne sme
+            // da nestane tiho; alat bi inače analizirao drugi upit od onog koji je napisan.
+            // ⚠ Imena polja zavise od verzije SqlParserCS — proveri IntelliSense-om (vidi
+            // napomenu u napredak-runde-3-4.md). Ako neko ime ne postoji, obriši tu liniju.
+            RejectUnsupportedClauses(
+            new (string, object?)[]
+            {
+                ("WITH", select.Query.With),
+                ("DISTINCT", sqlSelect.Distinct),
+                ("TOP", sqlSelect.Top),
+                ("INTO", sqlSelect.Into),
+                ("HAVING", sqlSelect.Having),
+                ("QUALIFY", sqlSelect.QualifyBy),
+                ("ORDER BY", select.Query.OrderBy),
+                ("LIMIT", select.Query.Limit),
+                ("OFFSET", select.Query.Offset),
+                ("FETCH", select.Query.Fetch)
+            });
+            if (sqlSelect.From.Count != 1)
+            {
+                throw new NotSupportedException($"Očekivana tačno jedna FROM stavka, dobijeno: {sqlSelect.From.Count}");
+            }
+
+            var fromItem = sqlSelect.From[0];
+
+            if (fromItem.Relation is not TableFactor.Table table)
+                throw new NotSupportedException($"FROM mora biti prosta tabela, dobijeno: {fromItem.Relation?.GetType().Name}");
+
+            // 1. Bazni ScanNode (primarna tabela iz FROM)
+            RelNode plan = BuildScan(table);
+
+            // 2. JOIN obrada
+            if (fromItem.Joins is not null)
+            {
+                foreach (var join in fromItem.Joins)
+                {
+                    plan = BuildJoin(plan, join);
+                }
+            }
+
+            // 3. WHERE obrada (Selection)
+            if (sqlSelect.Selection is not null)
+            {
+                plan = new FilterNode
+                {
+                    Input = plan,
+                    Predicate = BuildExpr(sqlSelect.Selection)
+                };
+            }
+
+            // 4. GROUP BY i agregati (problem 10)
+            // Agregate skupljamo iz OBE vrste SELECT stavki (sa i bez AS), a AggregateNode
+            // pravimo kad god postoji GROUP BY ILI bar jedan agregat (SELECT SUM(x) FROM ...
+            // je agregat sa praznom listom ključeva = jedan red).
+            var selectExpressions = UnwrapProjection(sqlSelect.Projection);
+            var aggregates = selectExpressions
+                .OfType<Expression.Function>()
+                .Select(BuildAggregate)
+                .ToList();
+            var groupKeys = BuildGroupKeys(sqlSelect.GroupBy, out var hasGroupBy);
+
+            if (!hasGroupBy && aggregates.Count > 0 && selectExpressions.Any(e => e is not Expression.Function))
+                throw new NotSupportedException(
+                    "Agregat bez GROUP BY ne sme se mešati sa neagregatnim stavkama u SELECT listi " +
+                    "(SQLite tada vraća proizvoljan red; semantika grain-a nije definisana).");
+
+            if (hasGroupBy || aggregates.Count > 0)
+            {
+                plan = new AggregateNode
+                {
+                    Input = plan,
+                    GroupKeys = groupKeys,
+                    Aggregates = aggregates
+                };
+            }
+
+            // 5. Projektovanje izlaznih kolona na kraju plana
+            plan = BuildProjection(plan, selectExpressions);
+
+            return plan;
+        }
+
+        private static void RejectUnsupportedClauses(params (string Clause, object? Value)[] clauses)
+        {
+            foreach (var (clause, value) in clauses)
+            {
+                if (IsPresent(value))
+                    throw new NotSupportedException(
+                        $"Klauza {clause} je van podržanog §3.1 fragmenta (V1 je ne analizira, pa bi je tiho izgubio).");
+            }
+        }
+
+        // Polja mogu biti klasa (null = nema), kolekcija (prazna = nema) ili bool/enum.
+        // Ako neki upit bez klauze X ipak baci "X nije podržan", to polje ima podrazumevanu
+        // vrednost koja nije null — prilagodi ovde ili ukloni polje iz liste.
+        private static bool IsPresent(object? value) => value switch
+        {
+            null => false,
+            bool flag => flag,
+            Enum e => Convert.ToInt64(e) != 0,
+            ICollection collection => collection.Count > 0,
+            _ => true
+        };
+
+        private static List<Expr> BuildGroupKeys(GroupByExpression? groupBy, out bool hasGroupBy)
+        {
+            switch (groupBy)
+            {
+                case null:
+                    hasGroupBy = false;
+                    return [];
+
+                case GroupByExpression.Expressions { ColumnNames.Count: > 0 } expressions:
+                    hasGroupBy = true;
+                    return expressions.ColumnNames.Select(BuildExpr).ToList();
+
+                case GroupByExpression.Expressions:
+                    // prazna lista = nema GROUP BY (parser može ovako da predstavi odsustvo)
+                    hasGroupBy = false;
+                    return [];
+
+                default:
+                    // npr. GROUP BY ALL — ranije se tiho ignorisalo
+                    throw new NotSupportedException(
+                        $"Oblik GROUP BY-a '{groupBy.GetType().Name}' nije podržan (samo lista izraza).");
+            }
+        }
+
+        private static ScanNode BuildScan(TableFactor.Table table) => new()
+        {
+            TableName = SqlIdentifier.FromObjectName(table.Name.ToString()),
+            Alias = table.Alias?.Name.Value   // .Value je ime bez navodnika (ToString() ih može vratiti)
+        };
+
+        private static JoinNode BuildJoin(RelNode left, Join join)
+        {
+            if (join.Relation is not TableFactor.Table table)
+                throw new NotSupportedException($"JOIN mora biti nad prostom tabelom, dobijeno: {join.Relation.GetType().Name}");
+
+            RelNode right = BuildScan(table);
+
+            if (join.JoinOperator is not JoinOperator.Inner innerJoin)
+                throw new NotSupportedException($"Podržan je samo INNER JOIN za sada, dobijeno: {join.JoinOperator.GetType().Name}");
+
+            if (innerJoin.JoinConstraint is not JoinConstraint.On onConstraint)
+                throw new NotSupportedException($"Podržan je samo ON uslov, dobijeno: {innerJoin.JoinConstraint.GetType().Name}");
+
+            return new JoinNode
+            {
+                Left = left,
+                Right = right,
+                Kind = JoinKind.Inner,
+                On = BuildExpr(onConstraint.Expression)
+            };
+        }
+
+        private static Expr BuildExpr(Expression expression)
+        {
+            return expression switch
+            {
+                Expression.CompoundIdentifier compound => new ColumnRef
+                {
+                    Table = compound.Idents.Count > 1 ? compound.Idents[0].Value : null,
+                    Column = compound.Idents[^1].Value
+                },
+                Expression.Identifier identifier => new ColumnRef
+                {
+                    Table = null,
+                    Column = identifier.Ident.Value
+                },
+                // Problem 13: InvariantCulture. Bez toga se "3.14" na računaru sa decimalnim
+                // zarezom čita kao 314 (tačka = separator hiljada). NumberStyles.Float namerno
+                // isključuje separator hiljada.
+                Expression.LiteralValue { Value: SqlParser.Ast.Value.Number number } =>
+                    new Literal { Value = double.Parse(number.Value, NumberStyles.Float, CultureInfo.InvariantCulture) },
+                Expression.BinaryOp binaryOp => new Comparison
+                {
+                    Left = BuildExpr(binaryOp.Left),
+                    Op = BuildBinaryOperator(binaryOp.Op),
+                    Right = BuildExpr(binaryOp.Right)
+                },
+                _ => throw new NotSupportedException($"Nepodržan tip izraza: {expression.GetType().Name}")
+            };
+        }
+
+        // Problem 14 (namerno NEPROMENJENO): samo "=". Svaki novi operator (<, >, AND, IN...) mora
+        // da stigne zajedno sa proverom Op == "=" u GrainAnalyzer.ResolveJoinColumns — vidi napomenu.
+        private static string BuildBinaryOperator(BinaryOperator op) => op switch
+        {
+            BinaryOperator.Eq => "=",
+            _ => throw new NotSupportedException(
+                $"Nepodržan operator poređenja: {op} — proveri tačan naziv u BinaryOperator enum-u pre dodavanja")
+        };
+
+        private static AggregateExpr BuildAggregate(Expression.Function function)
+        {
+            var name = function.Name.ToString().ToUpperInvariant();
+            if (name != "SUM")
+                throw new NotSupportedException($"Podržan je samo SUM za sada, dobijeno: {name}");
+
+            // ⚠ Imena Over/Filter proveri IntelliSense-om. SUM(x) OVER (...) je window funkcija
+            // (ne skuplja redove), a FILTER (WHERE ...) menja šta se sabira — ni jedno ne sme tiho da prođe.
+            if (IsPresent(function.Over))
+                throw new NotSupportedException("Window funkcije (OVER) nisu podržane.");
+            if (IsPresent(function.Filter))
+                throw new NotSupportedException("FILTER (WHERE ...) uz agregat nije podržan.");
+
+            if (function.Args is not FunctionArguments.List { ArgumentList: var argList })
+                throw new NotSupportedException($"Nepodržan oblik argumenata funkcije: {function.Args.GetType().Name}");
+
+            if (argList.DuplicateTreatment is not null)
+                throw new NotSupportedException("DISTINCT unutar agregata nije podržan za sada.");
+
+            if (argList.Args is not [FunctionArg.Unnamed { FunctionArgExpression: FunctionArgExpression.FunctionExpression exprArg }])
+                throw new NotSupportedException("SUM očekuje tačno jedan prost izraz kao argument.");
+
+            return new AggregateExpr
+            {
+                Kind = AggregateKind.Sum,
+                Argument = BuildExpr(exprArg.Expression),
+                Distinct = false
+            };
+        }
+    }
+}

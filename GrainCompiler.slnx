@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="GrainCompiler.Cli/GrainCompiler.Cli.csproj" />
+  <Project Path="GrainCompiler.Core/GrainCompiler.Core.csproj" />
+  <Project Path="GrainCompiler.Tests/GrainCompiler.Tests.csproj" />
+</Solution>
