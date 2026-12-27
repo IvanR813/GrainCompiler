@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="sr-Latn">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GrainCompiler</title>
+  <meta name="description" content="Proverava da li JOIN umnožava redove koje SUM sabira.">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="stil.css">
+</head>
+<body>
+  <header>
+    <h1>GrainCompiler</h1>
+    <p>Proverava da li JOIN umnožava redove koje SUM sabira. Presudu donosi iz šeme, pre izvršavanja upita.</p>
+  </header>
+
+  <main>
+    <form id="forma">
+      <label for="primer">Primer</label>
+      <select id="primer"></select>
+
+      <label for="sql">Upit</label>
+      <textarea id="sql" rows="9" spellcheck="false"></textarea>
+
+      <button type="submit">Analiziraj <kbd>Ctrl + Enter</kbd></button>
+
+      <details>
+        <summary>Šema i podaci</summary>
+        <label for="sema">SQLite naredbe. Možeš da ih zameniš svojim.</label>
+        <textarea id="sema" rows="18" spellcheck="false"></textarea>
+      </details>
+
+      <details>
+        <summary>Koji upiti su podržani</summary>
+        <dl>
+          <dt>Radi</dt>
+          <dd>jedan SELECT, INNER JOIN sa uslovom ON, WHERE, GROUP BY po kolonama, SUM(kolona), AS</dd>
+          <dt>Još ne radi</dt>
+          <dd>LEFT JOIN, COUNT, AVG, HAVING, ORDER BY, LIMIT, DISTINCT, WITH, UNION, podupiti, prozorske funkcije, SUM nad izrazom</dd>
+        </dl>
+        <p>Upit van ovog dela se odbija uz razlog. Nikad se ne proglašava bezbednim.</p>
+      </details>
+    </form>
+
+    <section id="izlaz" aria-live="polite" aria-label="Rezultat analize"></section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
