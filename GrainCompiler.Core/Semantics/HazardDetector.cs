@@ -57,6 +57,10 @@ namespace GrainCompiler.Core.Semantics
             var rows = new RowDetermination(facts, measure, keys);
             var multipliedBy = rows.Undetermined.ToList();
 
+            // Safe važi i bez nerazrešenog ključa, ali FanOut ne: možda bi baš taj ključ odredio tabelu.
+            if (multipliedBy.Count > 0 && groupKeys.Any(k => k is not ColumnRef c || facts.Resolve(c) is null))
+                return Unknown(aggregate, "GROUP BY sadrži alias ili izraz koji ne umem da razrešim");
+
             return multipliedBy.Count == 0
                 ? new(aggregate, VerdictKind.Safe, [], rows.Steps,
                       $"svaki red tabele '{measure}' ulazi u svoju grupu najviše jednom")

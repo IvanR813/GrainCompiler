@@ -91,7 +91,7 @@ namespace GrainCompiler.Core.Semantics
         private bool ComparesExactly(ColumnRef a, ColumnRef b)
         {
             var (x, y) = (ColumnOf(a), ColumnOf(b));
-            return x.HasBinaryCollation && y.HasBinaryCollation && x.ComparisonGroup == y.ComparisonGroup;
+            return x.HasBinaryCollation && y.HasBinaryCollation && x.ComparisonGroup == y.ComparisonGroup && x.ComparisonGroup != ComparisonGroup.Unknown;
         }
 
         public ColumnInfo ColumnOf(ColumnRef c) => Tables[c.Table!].FindColumn(c.Column)!;

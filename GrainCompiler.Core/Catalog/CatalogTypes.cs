@@ -21,6 +21,7 @@ namespace GrainCompiler.Core.Catalog
             get
             {
                 var type = SqlType.ToUpperInvariant();   // redosled pravila je iz SQLite dokumentacije
+                if (type == "ANY") return ComparisonGroup.Unknown;
                 if (type.Contains("INT")) return ComparisonGroup.Number;
                 if (type.Contains("CHAR") || type.Contains("CLOB") || type.Contains("TEXT")) return ComparisonGroup.Text;
                 if (type.Contains("BLOB") || type.Length == 0) return ComparisonGroup.Raw;
@@ -29,7 +30,7 @@ namespace GrainCompiler.Core.Catalog
         }
     }
 
-    public enum ComparisonGroup { Number, Text, Raw }
+    public enum ComparisonGroup { Number, Text, Raw, Unknown }
 
     public enum KeyKind { PrimaryKey, Unique }
 

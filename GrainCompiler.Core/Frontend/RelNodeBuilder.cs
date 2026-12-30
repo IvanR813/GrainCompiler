@@ -135,6 +135,8 @@ namespace GrainCompiler.Core.Frontend
                     return [];
 
                 case GroupByExpression.Expressions { ColumnNames.Count: > 0 } expressions:
+                    if (expressions.ColumnNames.Any(e => e is Expression.LiteralValue))
+                        throw new NotSupportedException("GROUP BY po rednom broju (npr. GROUP BY 1) nije podržan, napiši ime kolone.");
                     hasGroupBy = true;
                     return expressions.ColumnNames.Select(BuildExpr).ToList();
 
