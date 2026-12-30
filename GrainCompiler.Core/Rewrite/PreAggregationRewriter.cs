@@ -35,6 +35,8 @@ namespace GrainCompiler.Core.Rewrite
                 return RewriteResult.NotApplicable(Name, "nijedan agregat nema fan-out");
             if (context.GroupKeys is not { } groupKeys)
                 return RewriteResult.NotApplicable(Name, "GROUP BY sadrži nešto što nije kolona");
+            if (HasLeftJoin(context.Parts.Joins))
+                return RewriteResult.NotApplicable(Name, "upit ima LEFT JOIN (WHERE nad granom bi promenio značenje)");
 
             // Uslov 1: kandidati za centar.
             var centers = groupKeys.Count > 0
@@ -109,19 +111,19 @@ namespace GrainCompiler.Core.Rewrite
             {
                 var aggregate = aggregates[j];
                 var verdict = context.VerdictFor(aggregate);
-                if (verdict.Kind == VerdictKind.Unknown || verdict.Measure is not { } measure)
-                    return No($"{SqlWriter.Aggregate(aggregate)}: mera nije poznata");
+                if (verdict.Kind == VerdictKind.Unknown || verdict.MeasureExpr is not { } measure
+                    || verdict.MeasureTables is not [var table])
+                    return No($"{SqlWriter.Aggregate(aggregate)}: mera nije iz tačno jedne tabele");
 
-                var table = measure.Table!;
+                var column = SqlWriter.Expr(measure);
                 if (RewriteContext.Same(table, center))
                 {
                     // Posle pre-agregacije svaki red centra je u rezultatu tačno jednom, pa agregat nad
                     // kolonom centra ostaje kakav je (i DISTINCT, i MIN, i sve ostalo).
-                    outer[j] = SqlWriter.Aggregate(aggregate);
+                    outer[j] = SqlWriter.AggregateOver(aggregate, column);
                     continue;
                 }
 
-                var column = SqlWriter.Column(measure);
                 var alias = SqlWriter.Name(table);
                 switch (aggregate.Kind)
                 {
@@ -193,6 +195,9 @@ namespace GrainCompiler.Core.Rewrite
 
             RewriteResult No(string reason) => RewriteResult.NotApplicable(Name, reason);
         }
+
+        private static bool HasLeftJoin(RelNode node) =>
+            node is JoinNode join && (join.Kind == JoinKind.Left || HasLeftJoin(join.Left));
 
         /// Svi uslovi iz ON i WHERE kao ravna lista (AND se rastavlja).
         private static List<Expr> Conjuncts(PlanParts parts)

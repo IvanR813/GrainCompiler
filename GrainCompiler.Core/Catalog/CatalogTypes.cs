@@ -35,7 +35,15 @@ namespace GrainCompiler.Core.Catalog
     public enum KeyKind { PrimaryKey, Unique }
 
     /// <summary>Jedan ključ tabele = SKUP kolona koji zajedno jednoznačno određuje red.</summary>
-    public sealed record KeyInfo(KeyKind Kind, IReadOnlyList<string> Columns);
+    public sealed record KeyInfo(KeyKind Kind, IReadOnlyList<string> Columns)
+    {
+        /// Odakle znamo da je ovo ključ. Iz šeme (PK/UNIQUE) uvek Enforced: SQLite ih uvek sprovodi.
+        /// Observed = jedinstveno u podacima; Declared = korisnik je rekao; Conflict = rekao je, a podaci kažu suprotno.
+        public EvidenceLevel Evidence { get; init; } = EvidenceLevel.Enforced;
+
+        /// Ključ koji sme da se koristi u dokazu. Conflict ne sme.
+        public bool Usable => Evidence != EvidenceLevel.Conflict;
+    }
 
     /// <param name="ToColumns">
     /// Ciljne kolone FK-a. Za "REFERENCES t" bez liste kolona (problem 19) to su PK kolone ciljne tabele;
@@ -62,7 +70,7 @@ namespace GrainCompiler.Core.Catalog
         public bool IsUniqueOn(IEnumerable<string> columns)
         {
             var given = new HashSet<string>(columns, StringComparer.OrdinalIgnoreCase);
-            return Keys.Any(k => k.Columns.Count > 0 && k.Columns.All(given.Contains));
+            return Keys.Any(k => k.Usable && k.Columns.Count > 0 && k.Columns.All(given.Contains));
         }
     }
 }

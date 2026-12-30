@@ -30,6 +30,14 @@ namespace GrainCompiler.Core.Ir
         public required Expr Right { get; init; }
     }
 
+    /// Aritmetika u argumentu agregata: SUM(i.qty * p.price). Op je "+", "-", "*" ili "/".
+    public sealed class Arithmetic : Expr
+    {
+        public required Expr Left { get; init; }
+        public required string Op { get; init; }
+        public required Expr Right { get; init; }
+    }
+
     public sealed class Conjunction : Expr
     {
         public required IReadOnlyList<Expr> Items { get; init; }

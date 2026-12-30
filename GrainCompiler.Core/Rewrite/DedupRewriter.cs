@@ -41,18 +41,22 @@ namespace GrainCompiler.Core.Rewrite
                 var verdict = context.VerdictFor(aggregates[j]);
                 if (aggregates[j].Kind == AggregateKind.CountStar) continue;
 
-                if (verdict.Measure is not { } measure)
+                if (verdict.MeasureExpr is not { } measure || verdict.MeasureTables is not { } tables)
                     return RewriteResult.NotApplicable(Name, $"{SqlWriter.Aggregate(aggregates[j])}: mera nije poznata");
-                baseColumns.Add($"{SqlWriter.Column(measure)} AS m{j}");
+                baseColumns.Add($"{SqlWriter.Expr(measure)} AS m{j}");
 
                 if (verdict.Kind != VerdictKind.FanOut) continue;
+
+                // Identitet reda mere = ključevi SVIH tabela mere (S1: za i.qty * p.price to su ključ od i i ključ od p).
                 identity[j] = [];
-                var keyColumns = context.IdentityColumns(measure.Table!);
-                for (var n = 0; n < keyColumns.Count; n++)
+                foreach (var table in tables)
                 {
-                    var name = $"k{j}_{n}";
-                    baseColumns.Add($"{SqlWriter.Name(measure.Table!)}.{SqlWriter.Name(keyColumns[n])} AS {name}");
-                    identity[j].Add(name);
+                    foreach (var keyColumn in context.IdentityColumns(table))
+                    {
+                        var name = $"k{j}_{identity[j].Count}";
+                        baseColumns.Add($"{SqlWriter.Name(table)}.{SqlWriter.Name(keyColumn)} AS {name}");
+                        identity[j].Add(name);
+                    }
                 }
             }
 

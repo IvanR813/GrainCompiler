@@ -29,7 +29,14 @@ namespace GrainCompiler.Core.Semantics
         IReadOnlyList<DerivationStep> Steps,
         string Explanation,
         ColumnRef? Measure = null,
-        RowDetermination? Proof = null);
+        RowDetermination? Proof = null,
+        IReadOnlyList<string>? MeasureTables = null,
+        Expr? MeasureExpr = null)
+    {
+        /// Koraci dokaza koji se oslanjaju na ključ koji baza NE garantuje (S2). Presuda Safe važi samo dok oni važe.
+        public IEnumerable<DerivationStep> Assumptions =>
+            Steps.Where(s => s.Key.Evidence != EvidenceLevel.Enforced);
+    }
 
     public sealed class HazardDetector
     {
@@ -57,25 +64,73 @@ namespace GrainCompiler.Core.Semantics
                     "COUNT(*) broji redove spoja, a ne redove neke tabele; napiši COUNT(t.kolona) ili COUNT(DISTINCT t.kljuc)");
             }
 
-            if (aggregate.Argument is not ColumnRef argument)
-                return Unknown(aggregate, "argument nije prosta kolona, pa se mera ne može odrediti");
-            if (facts.Resolve(argument) is not { Table: { } measure } column)
-                return Unknown(aggregate, $"kolona '{argument.Column}' ne postoji ili je dvosmislena");
+            // Argument može biti izraz (S1): skupi sve kolone i razreši im tabele.
+            var columns = new List<ColumnRef>();
+            if (!CollectColumns(aggregate.Argument!, facts, columns))
+                return Unknown(aggregate, "neka kolona u argumentu ne postoji ili je dvosmislena");
+
+            var measureTables = columns.Select(c => c.Table!).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var measureExpr = Qualify(aggregate.Argument!, facts);
+            var single = aggregate.Argument is ColumnRef ? columns[0] : null;
+
+            if (measureTables.Count == 0)
+            {
+                // SUM(1) i slično: nema reda mere, kao COUNT(*).
+                if (facts.Tables.Count == 1)
+                    return new(aggregate, VerdictKind.Safe, [], [], "argument bez kolone nad jednom tabelom", null, null, [], measureExpr);
+                return Unknown(aggregate, "argument bez kolone broji redove spoja, a ne redove neke tabele");
+            }
 
             if (!AggregateSensitivity.IsDuplicationSensitive(aggregate.Kind, aggregate.Distinct))
-                return new(aggregate, VerdictKind.Safe, [], [], "agregat nije osetljiv na dupliranje redova", column);
+                return new(aggregate, VerdictKind.Safe, [], [], "agregat nije osetljiv na dupliranje redova",
+                           single, null, measureTables, measureExpr);
 
             // Ključ koji ne umemo da razrešimo se izostavlja: manje poznatih kolona = oprezniji zaključak.
             var keys = groupKeys.OfType<ColumnRef>().Select(facts.Resolve).OfType<ColumnRef>();
-            var rows = new RowDetermination(facts, measure, keys);
+            var rows = new RowDetermination(facts, measureTables, keys);
             var multipliedBy = rows.Undetermined.ToList();
+            var what = SqlText(measureExpr);
 
             return multipliedBy.Count == 0
                 ? new(aggregate, VerdictKind.Safe, [], rows.Steps,
-                      $"svaki red tabele '{measure}' ulazi u svoju grupu najviše jednom", column, rows)
+                      $"svaki red mere ({string.Join(" × ", measureTables)}) ulazi u svoju grupu najviše jednom",
+                      single, rows, measureTables, measureExpr)
                 : new(aggregate, VerdictKind.FanOut, multipliedBy, rows.Steps,
-                      $"{measure}.{column.Column} može da se ponovi zbog: {string.Join(", ", multipliedBy)}", column, rows);
+                      $"{what} može da se ponovi zbog: {string.Join(", ", multipliedBy)}",
+                      single, rows, measureTables, measureExpr);
         }
+
+        private static bool CollectColumns(Expr expr, QueryFacts facts, List<ColumnRef> into)
+        {
+            switch (expr)
+            {
+                case ColumnRef c:
+                    var resolved = facts.Resolve(c);
+                    if (resolved is null) return false;
+                    into.Add(resolved);
+                    return true;
+                case Arithmetic a:
+                    return CollectColumns(a.Left, facts, into) && CollectColumns(a.Right, facts, into);
+                default:
+                    return true;   // literal
+            }
+        }
+
+        /// Kopija izraza u kojoj svaka kolona ima prefiks tabele (za SQL koji pišu popravke).
+        private static Expr Qualify(Expr expr, QueryFacts facts) => expr switch
+        {
+            ColumnRef c => facts.Resolve(c) ?? c,
+            Arithmetic a => new Arithmetic { Left = Qualify(a.Left, facts), Op = a.Op, Right = Qualify(a.Right, facts) },
+            _ => expr
+        };
+
+        private static string SqlText(Expr expr) => expr switch
+        {
+            ColumnRef c => $"{c.Table}.{c.Column}",
+            Literal l => l.Sql ?? l.Value.ToString() ?? "",
+            Arithmetic a => $"({SqlText(a.Left)} {a.Op} {SqlText(a.Right)})",
+            _ => "?"
+        };
 
         private static AggregateVerdict Unknown(AggregateExpr aggregate, string reason) =>
             new(aggregate, VerdictKind.Unknown, [], [], reason);

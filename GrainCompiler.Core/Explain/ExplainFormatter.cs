@@ -1,4 +1,5 @@
 ﻿using System.Text;
+using GrainCompiler.Core.Catalog;
 using GrainCompiler.Core.Codegen;
 using GrainCompiler.Core.Pipeline;
 using GrainCompiler.Core.Semantics;
@@ -105,6 +106,8 @@ namespace GrainCompiler.Core.Explain
                 }
             }
 
+            foreach (var step in verdict.Assumptions)
+                text.AppendLine($"      PRETPOSTAVKA [{step.Key.Evidence}]: {{{string.Join(", ", step.Key.Columns)}}} je jedinstveno u {step.Alias}");
             text.AppendLine($"      Zaključak: {verdict.Explanation}");
         }
 

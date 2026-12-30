@@ -33,6 +33,12 @@ namespace GrainCompiler.Core.Verify
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
                 statements.Add(reader.GetString(0));
+            // Ključevi koje baza ne sprovodi (Observed/Declared) dobijaju UNIQUE indeks u test bazama:
+            // proveravamo popravku pod istom pretpostavkom pod kojom je presuda doneta (S2).
+            foreach (var table in catalog.Tables.Values)
+                foreach (var key in table.Keys.Where(k => k.Usable && k.Evidence != EvidenceLevel.Enforced))
+                    statements.Add($"CREATE UNIQUE INDEX IF NOT EXISTS {Quote("assumed_" + table.Name + "_" + string.Join("_", key.Columns))} " +
+                                   $"ON {Quote(table.Name)} ({string.Join(", ", key.Columns.Select(Quote))})");
             _schemaSql = statements;
         }
 

@@ -180,17 +180,22 @@ namespace GrainCompiler.Core.Frontend
 
             RelNode right = BuildScan(table);
 
-            if (join.JoinOperator is not JoinOperator.Inner innerJoin)
-                throw new NotSupportedException($"Podržan je samo INNER JOIN za sada, dobijeno: {join.JoinOperator?.GetType().Name}");
+            var (kind, constraint) = join.JoinOperator switch
+            {
+                JoinOperator.Inner inner => (JoinKind.Inner, inner.JoinConstraint),
+                JoinOperator.LeftOuter leftOuter => (JoinKind.Left, leftOuter.JoinConstraint),
+                _ => throw new NotSupportedException(
+                    $"Podržani su INNER i LEFT JOIN, dobijeno: {join.JoinOperator?.GetType().Name}")
+            };
 
-            if (innerJoin.JoinConstraint is not JoinConstraint.On onConstraint)
-                throw new NotSupportedException($"Podržan je samo ON uslov, dobijeno: {innerJoin.JoinConstraint.GetType().Name}");
+            if (constraint is not JoinConstraint.On onConstraint)
+                throw new NotSupportedException($"Podržan je samo ON uslov, dobijeno: {constraint.GetType().Name}");
 
             return new JoinNode
             {
                 Left = left,
                 Right = right,
-                Kind = JoinKind.Inner,
+                Kind = kind,
                 On = BuildPredicate(onConstraint.Expression)
             };
         }
@@ -311,10 +316,6 @@ namespace GrainCompiler.Core.Frontend
             if (argList.Args is not [FunctionArg.Unnamed { FunctionArgExpression: FunctionArgExpression.FunctionExpression argument }])
                 throw new NotSupportedException($"{name} očekuje tačno jedan argument.");
 
-            // V1: argument je kolona. Izrazi (SUM(a * b)) su u stretch delu, jer meru čine dve tabele.
-            if (argument.Expression is not (Expression.Identifier or Expression.CompoundIdentifier))
-                throw new NotSupportedException(
-                    $"Argument agregata mora biti kolona, dobijeno: {argument.Expression.ToSql()}");
 
             AggregateKind kind;
             switch (name)
@@ -327,7 +328,31 @@ namespace GrainCompiler.Core.Frontend
                 default: throw new NotSupportedException($"Funkcija {name} nije podržan agregat.");
             }
 
-            return new AggregateExpr { Kind = kind, Argument = BuildExpr(argument.Expression), Distinct = distinct };
+            return new AggregateExpr { Kind = kind, Argument = BuildMeasure(argument.Expression), Distinct = distinct };
+        }
+
+        /// Argument agregata: kolona, broj, ili +, -, *, / nad njima (stretch S1).
+        private static Expr BuildMeasure(Expression expression)
+        {
+            switch (expression)
+            {
+                case Expression.Nested nested:
+                    return BuildMeasure(nested.Expression);
+                case Expression.Identifier or Expression.CompoundIdentifier or Expression.LiteralValue { Value: Value.Number }:
+                    return BuildExpr(expression);
+                case Expression.BinaryOp { Op: BinaryOperator.Plus or BinaryOperator.Minus
+                                              or BinaryOperator.Multiply or BinaryOperator.Divide } binary:
+                    var op = binary.Op switch
+                    {
+                        BinaryOperator.Plus => "+",
+                        BinaryOperator.Minus => "-",
+                        BinaryOperator.Multiply => "*",
+                        _ => "/"
+                    };
+                    return new Arithmetic { Left = BuildMeasure(binary.Left), Op = op, Right = BuildMeasure(binary.Right) };
+                default:
+                    throw new NotSupportedException($"Argument agregata nije podržan: {expression.ToSql()}");
+            }
         }
 
         /// U SQLite-u je "SELECT o.id, SUM(...) GROUP BY c.id" dozvoljeno, ali o.id je tada vrednost

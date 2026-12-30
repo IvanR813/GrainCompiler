@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using GrainCompiler.Core.Ir;
 
 namespace GrainCompiler.Web;
@@ -22,7 +22,7 @@ public static class SqlTekst
     public static string Izvor(RelNode cvor) => cvor switch
     {
         ScanNode s => s.Alias is null ? Ime(s.TableName) : $"{Ime(s.TableName)} {Ime(s.Alias)}",
-        JoinNode j => $"{Izvor(j.Left)} JOIN {Izvor(j.Right)} ON {Izraz(j.On)}",
+        JoinNode j => $"{Izvor(j.Left)} {(j.Kind == JoinKind.Left ? "LEFT JOIN" : "JOIN")} {Izvor(j.Right)} ON {Izraz(j.On)}",
         FilterNode f => $"{Izvor(f.Input)} WHERE {Izraz(f.Predicate)}",
         _ => throw new NotSupportedException($"{cvor.GetType().Name} ne može u FROM."),
     };

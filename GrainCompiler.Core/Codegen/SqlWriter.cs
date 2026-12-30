@@ -79,6 +79,9 @@ namespace GrainCompiler.Core.Codegen
                 case Comparison comparison:
                     return $"{Expr(comparison.Left)} {comparison.Op} {Expr(comparison.Right)}";
 
+                case Arithmetic arithmetic:
+                    return $"({Expr(arithmetic.Left)} {arithmetic.Op} {Expr(arithmetic.Right)})";
+
                 case Conjunction conjunction:
                     return string.Join(" AND ", conjunction.Items.Select(Expr));
 

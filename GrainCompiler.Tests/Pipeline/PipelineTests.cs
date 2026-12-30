@@ -53,15 +53,21 @@ public class PipelineTests
             """);
 
         Assert.Equal(CompileStatus.Hazard, result.Status);
-        Assert.Single(result.NotApplicable);
-        Assert.Equal("izbacivanje duplikata po ključu", result.Chosen!.Candidate.Strategy);
+        // S3: items ne daje meru ni ključ grupe, pa EXISTS popravka postaje prva i najčitljivija.
+        Assert.Equal("EXISTS umesto spoja", result.Chosen!.Candidate.Strategy);
+        Assert.Contains("EXISTS (SELECT 1 FROM items AS i WHERE i.order_id = o.id)", result.Chosen.Candidate.Sql);
+        Assert.All(result.Candidates, c => Assert.Equal(VerificationStatus.Pass, c.Outcome.Status));
     }
 
     [Theory]
     [InlineData("SELECT c.id, SUM(o.amount), SUM(p.amount) FROM customer c JOIN orders o ON o.customer_id = c.id JOIN payments p ON p.customer_id = c.id WHERE p.id = 7 GROUP BY c.id", CompileStatus.Hazard)]
     [InlineData("SELECT c.id, SUM(o.amount) FROM customer c JOIN orders o ON o.customer_id = c.id JOIN payments p ON p.customer_id = c.id WHERE p.id = 7 GROUP BY c.id", CompileStatus.Safe)]
     [InlineData("SELECT c.id, COUNT(*) FROM customer c JOIN orders o ON o.customer_id = c.id GROUP BY c.id", CompileStatus.Unknown)]
-    [InlineData("SELECT c.id, SUM(o.amount) FROM customer c LEFT JOIN orders o ON o.customer_id = c.id GROUP BY c.id", CompileStatus.Unsupported)]
+    [InlineData("SELECT c.id, SUM(o.amount) FROM customer c LEFT JOIN orders o ON o.customer_id = c.id GROUP BY c.id", CompileStatus.Safe)]
+    [InlineData("SELECT c.name, SUM(c.credit_limit) FROM customer c LEFT JOIN orders o ON o.customer_id = c.id GROUP BY c.name", CompileStatus.Hazard)]
+    [InlineData("SELECT c.id, SUM(o.amount) FROM customer c RIGHT JOIN orders o ON o.customer_id = c.id GROUP BY c.id", CompileStatus.Unsupported)]
+    [InlineData("SELECT o.id, SUM(i.qty * o.amount) FROM orders o JOIN items i ON i.order_id = o.id GROUP BY o.id", CompileStatus.Safe)]
+    [InlineData("SELECT c.id, SUM(i.qty * o.amount) FROM customer c JOIN orders o ON o.customer_id = c.id JOIN items i ON i.order_id = o.id JOIN payments p ON p.customer_id = c.id GROUP BY c.id", CompileStatus.Hazard)]
     [InlineData("SELECT c.id, SUM(o.nema) FROM customer c JOIN orders o ON o.customer_id = c.id GROUP BY c.id", CompileStatus.Invalid)]
     [InlineData("SELECT c.id, SUM(o.amount) FROM customer c JOIN orders o ON o.customer_id = c.id GROUP BY c.id ORDER BY c.id", CompileStatus.Unsupported)]
     public void Status(string sql, CompileStatus expected) =>

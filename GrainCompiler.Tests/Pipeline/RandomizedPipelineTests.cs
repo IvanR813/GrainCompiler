@@ -35,6 +35,8 @@ public class RandomizedPipelineTests
         ["code"] = ["k", "v"], ["loose"] = ["k", "v"]
     };
 
+    public static int PipelineDatabases = 60;
+
     private static readonly string[] Functions = ["SUM", "SUM", "COUNT", "AVG", "MIN", "MAX", "COUNT DISTINCT", "SUM DISTINCT"];
 
     [Fact]
@@ -46,10 +48,10 @@ public class RandomizedPipelineTests
         db.Open();
         using (var cmd = db.CreateCommand()) { cmd.CommandText = Schema; cmd.ExecuteNonQuery(); }
         var catalog = SchemaCatalog.FromSqlite(db);
-        var pipeline = new GrainCompilerPipeline(new PipelineOptions { Databases = 60, Seed = seed });
+        var pipeline = new GrainCompilerPipeline(new PipelineOptions { Databases = PipelineDatabases, Seed = seed });
         var random = new Random(seed);
 
-        int total = 0, safe = 0, hazard = 0, repaired = 0, preAggregation = 0;
+        int total = 0, safe = 0, hazard = 0, repaired = 0, preAggregation = 0; var byStrategy = new Dictionary<string, int>(); int confirmed = 0;
         while (total < queries)
         {
             var sql = RandomQuery(random);
@@ -71,11 +73,13 @@ public class RandomizedPipelineTests
             }
 
             if (result.Status == CompileStatus.Hazard) hazard++;
+            if (result.OriginalCheck?.Status == VerificationStatus.Counterexample) confirmed++;
             if (result.Chosen is not null) repaired++;
 
             foreach (var candidate in result.Candidates)
             {
                 if (candidate.Candidate.Strategy == "pre-agregacija") preAggregation++;
+                byStrategy[candidate.Candidate.Strategy] = byStrategy.GetValueOrDefault(candidate.Candidate.Strategy) + 1;
                 var check = verifier.Check(candidate.Candidate.Sql);
                 Assert.True(check.Status == VerificationStatus.Pass,
                     $"Kandidat '{candidate.Candidate.Strategy}' pogrešan:\n{sql}\n---\n{candidate.Candidate.Sql}\n" +
@@ -83,6 +87,7 @@ public class RandomizedPipelineTests
             }
         }
 
+        Console.WriteLine($"  fan-out potvrđen kontraprimerom: {confirmed}/{hazard}; kandidati po strategiji: " + string.Join(", ", byStrategy.Select(kv => $"{kv.Key} {kv.Value}")));
         return (total, safe, hazard, repaired, preAggregation);
     }
 
@@ -103,7 +108,9 @@ public class RandomizedPipelineTests
         for (var i = 1; i <= count; i++)
         {
             tables.Add(names[random.Next(names.Length)]);
-            from += $" JOIN {tables[i]} t{i} ON {NumCol(i)} = {NumCol(random.Next(i))}";
+            var join = random.Next(3) == 0 ? "LEFT JOIN" : "JOIN";
+            from += $" {join} {tables[i]} t{i} ON {NumCol(i)} = {NumCol(random.Next(i))}";
+            if (random.Next(5) == 0) from += $" AND {NumCol(i)} = {random.Next(1, 4)}";
             if (random.Next(4) == 0) from += $" AND {NumCol(i)} = {NumCol(random.Next(i))}";
         }
 
@@ -117,7 +124,9 @@ public class RandomizedPipelineTests
         for (var a = random.Next(1, 4); a > 0; a--)
         {
             var function = Functions[random.Next(Functions.Length)];
-            var column = NumCol(random.Next(tables.Count));
+            var column = random.Next(4) == 0
+                ? $"{NumCol(random.Next(tables.Count))} * {NumCol(random.Next(tables.Count))}"
+                : NumCol(random.Next(tables.Count));
             aggregates.Add(function.Contains(' ')
                 ? $"{function.Split(' ')[0]}(DISTINCT {column})"
                 : $"{function}({column})");

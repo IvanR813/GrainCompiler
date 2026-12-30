@@ -2,7 +2,7 @@
 using System.Collections.Generic;
 using System.Text;
 
-namespace GrainCompiler.Core.Semantics
+namespace GrainCompiler.Core.Catalog
 {
     /// <summary>
     /// Koliko jak je dokaz iza jednog cardinality/grain zaključka (§4.2).

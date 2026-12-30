@@ -63,11 +63,19 @@ namespace GrainCompiler.Core.Verify
                 var aggregate = _aggregates[j];
                 if (aggregate.Kind == AggregateKind.CountStar) { identityAt[j] = valueAt[j] = -1; continue; }
 
-                var measure = _facts.Resolve((ColumnRef)aggregate.Argument!)!;
-                identityAt[j] = columns.Count;
-                columns.Add(Identity(db, measure.Table!));
+                // Red mere = po jedan red iz svake tabele čija se kolona pojavljuje u argumentu (S1).
+                var tables = new List<string>();
+                var value = RenderMeasure(aggregate.Argument!, tables);
+                identityAt[j] = -1;
+                if (tables.Count > 0)
+                {
+                    identityAt[j] = columns.Count;
+                    columns.Add(tables.Count == 1
+                        ? Identity(db, tables[0])
+                        : "json_array(" + string.Join(", ", tables.Select(t => Identity(db, t))) + ")");
+                }
                 valueAt[j] = columns.Count;
-                columns.Add(Render(measure));
+                columns.Add(value);
             }
 
             var sql = $"SELECT {(columns.Count == 0 ? "1" : string.Join(", ", columns))} FROM {_from}"
@@ -118,7 +126,7 @@ namespace GrainCompiler.Core.Verify
 
             // Osetljivi agregati: svaki red mere JEDNOM — izbaci ponavljanja istog identiteta.
             IEnumerable<object?[]> measureRows = rows;
-            if (AggregateSensitivity.IsDuplicationSensitive(aggregate.Kind, aggregate.Distinct))
+            if (identityAt >= 0 && AggregateSensitivity.IsDuplicationSensitive(aggregate.Kind, aggregate.Distinct))
                 measureRows = rows.DistinctBy(r => ResultSet.Canon(r[identityAt]));
 
             var values = measureRows.Select(r => r[valueAt]).Where(v => v is not null).ToList();
@@ -180,6 +188,24 @@ namespace GrainCompiler.Core.Verify
             if (hasRowid) return $"{Quote(alias)}.rowid";
             var pk = table.PrimaryKey.Select(c => $"{Quote(alias)}.{Quote(c)}");
             return "json_array(" + string.Join(", ", pk) + ")";
+        }
+
+        /// Argument agregata kao SQL tekst sa razrešenim kolonama; usput skuplja tabele mere.
+        private string RenderMeasure(Expr expr, List<string> tables)
+        {
+            switch (expr)
+            {
+                case ColumnRef c:
+                    var resolved = _facts.Resolve(c) ?? throw new NotSupportedException($"Orakl: kolona {c.Column}?");
+                    if (!tables.Contains(resolved.Table!, StringComparer.OrdinalIgnoreCase)) tables.Add(resolved.Table!);
+                    return Render(resolved);
+                case Literal l:
+                    return l.Sql ?? Convert.ToString(l.Value, CultureInfo.InvariantCulture)!;
+                case Arithmetic a:
+                    return $"({RenderMeasure(a.Left, tables)} {a.Op} {RenderMeasure(a.Right, tables)})";
+                default:
+                    throw new NotSupportedException($"Orakl: argument {expr.GetType().Name}");
+            }
         }
 
         private static string Render(ColumnRef c) => $"{Quote(c.Table!)}.{Quote(c.Column)}";

@@ -74,7 +74,8 @@ namespace GrainCompiler.Core.Pipeline
 
         /// Redosled je i redosled prednosti: prvi kandidat koji prođe proveru se bira.
         /// Pre-agregacija je prva jer je obično brža; izbacivanje duplikata je rezerva koja uvek radi.
-        public IReadOnlyList<IRewriter> Rewriters { get; init; } = [new PreAggregationRewriter(), new DedupRewriter()];
+        public IReadOnlyList<IRewriter> Rewriters { get; init; } =
+            [new SemiJoinRewriter(), new PreAggregationRewriter(), new DedupRewriter()];
     }
 
     /// <summary>

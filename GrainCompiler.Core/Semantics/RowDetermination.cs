@@ -12,13 +12,25 @@ namespace GrainCompiler.Core.Semantics
         /// Kolone koje u preživelom redu ne mogu biti NULL jer učestvuju u jednakosti.
         public List<ColumnRef> NotNull { get; } = [];
 
+        /// LEFT JOIN: jednakost iz ON uslova važi samo u jednom smeru, od sačuvane strane ka tabeli koja
+        /// može biti dopunjena NULL-ovima (S6).
+        public List<(ColumnRef From, ColumnRef To)> DirectedEqualities { get; } = [];
+
+        /// LEFT JOIN: kolone desne tabele iz ON jednakosti. Mogu biti NULL samo u "praznom" redu, a takav
+        /// red je najviše jedan, pa za određivanje tabele smeju da se koriste i kad su nullable (S6).
+        public List<ColumnRef> NullSafe { get; } = [];
+
         public static QueryFacts From(RelNode input, SchemaCatalog catalog)
         {
             var facts = new QueryFacts();
-            var predicates = new List<Expr>();
+            var predicates = new List<(Expr Predicate, string? NullableAlias)>();
             facts.Visit(input, catalog, predicates);
             // Tek kad su poznate SVE tabele, jer se kolona bez prefiksa traži u svima.
-            foreach (var predicate in predicates) facts.AddPredicate(predicate);
+            foreach (var (predicate, nullableAlias) in predicates)
+            {
+                if (nullableAlias is null) facts.AddPredicate(predicate);
+                else facts.AddLeftJoinPredicate(predicate, nullableAlias);
+            }
             return facts;
         }
 
@@ -32,7 +44,7 @@ namespace GrainCompiler.Core.Semantics
             return owners.Count == 1 ? new ColumnRef { Table = owners[0], Column = column.Column } : null;
         }
 
-        private void Visit(RelNode node, SchemaCatalog catalog, List<Expr> predicates)
+        private void Visit(RelNode node, SchemaCatalog catalog, List<(Expr, string?)> predicates)
         {
             switch (node)
             {
@@ -42,14 +54,15 @@ namespace GrainCompiler.Core.Semantics
                     if (!Tables.TryAdd(scan.Alias ?? scan.TableName, table))
                         throw new NotSupportedException($"Alias '{scan.Alias ?? scan.TableName}' se ponavlja.");
                     break;
-                case JoinNode { Kind: JoinKind.Inner } join:
+                case JoinNode join:
                     Visit(join.Left, catalog, predicates);
                     Visit(join.Right, catalog, predicates);
-                    predicates.Add(join.On);
+                    var right = (ScanNode)join.Right;
+                    predicates.Add((join.On, join.Kind == JoinKind.Left ? right.Alias ?? right.TableName : null));
                     break;
                 case FilterNode filter:
                     Visit(filter.Input, catalog, predicates);
-                    predicates.Add(filter.Predicate);
+                    predicates.Add((filter.Predicate, null));
                     break;
                 default:
                     throw new NotSupportedException($"{node.GetType().Name} ispod agregata nije podržan.");
@@ -81,6 +94,56 @@ namespace GrainCompiler.Core.Semantics
                     break;
             }
         }
+        /// <summary>
+        /// ON uslov LEFT JOIN-a ne izbacuje redove leve strane, pa iz njega NE sledi da kolone nisu NULL.
+        /// Sledi samo: ako desna tabela ima par, par zadovoljava uslov. Zato:
+        ///  - leva = desna kolona: znanje teče samo sleva nadesno;
+        ///  - desna = konstanta, desna = desna: važi za desnu tabelu;
+        ///  - uslov samo nad levim tabelama: ne kaže ništa, preskače se.
+        /// </summary>
+        private void AddLeftJoinPredicate(Expr predicate, string nullableAlias)
+        {
+            bool IsRight(ColumnRef c) => string.Equals(c.Table, nullableAlias, StringComparison.OrdinalIgnoreCase);
+
+            switch (predicate)
+            {
+                case Conjunction and:
+                    foreach (var item in and.Items) AddLeftJoinPredicate(item, nullableAlias);
+                    break;
+
+                case Comparison { Op: "=", Left: ColumnRef l, Right: ColumnRef r }:
+                    var (left, right) = (Require(l), Require(r));
+                    if (!ComparesExactly(left, right)) break;
+                    if (IsRight(left) && IsRight(right))
+                    {
+                        Equalities.Add((left, right));
+                        NullSafe.Add(left);
+                        NullSafe.Add(right);
+                    }
+                    else if (IsRight(left) || IsRight(right))
+                    {
+                        var (from, to) = IsRight(right) ? (left, right) : (right, left);
+                        DirectedEqualities.Add((from, to));
+                        NullSafe.Add(to);
+                    }
+                    break;
+
+                case Comparison { Op: "=", Left: ColumnRef c, Right: Literal }:
+                    AddLeftJoinConstant(Require(c), IsRight);
+                    break;
+                case Comparison { Op: "=", Left: Literal, Right: ColumnRef c }:
+                    AddLeftJoinConstant(Require(c), IsRight);
+                    break;
+            }
+        }
+
+        private void AddLeftJoinConstant(ColumnRef column, Func<ColumnRef, bool> isRight)
+        {
+            if (!isRight(column) || !ColumnOf(column).HasBinaryCollation) return;
+            Constants.Add(column);
+            NullSafe.Add(column);
+        }
+
         private void AddConstant(ColumnRef column)
         {
             NotNull.Add(column);
@@ -91,7 +154,7 @@ namespace GrainCompiler.Core.Semantics
         private bool ComparesExactly(ColumnRef a, ColumnRef b)
         {
             var (x, y) = (ColumnOf(a), ColumnOf(b));
-            return x.HasBinaryCollation && y.HasBinaryCollation && x.ComparisonGroup == y.ComparisonGroup;
+            return x.HasBinaryCollation && y.HasBinaryCollation && x.ComparisonGroup == y.ComparisonGroup && x.ComparisonGroup != ComparisonGroup.Unknown;
         }
 
         public ColumnInfo ColumnOf(ColumnRef c) => Tables[c.Table!].FindColumn(c.Column)!;
@@ -113,17 +176,26 @@ namespace GrainCompiler.Core.Semantics
         // Poznata kolona → zašto je poznata. Ključ je (alias, kolona) malim slovima.
         private readonly Dictionary<(string, string), string> _known = [];
         private readonly HashSet<(string, string)> _notNull = [];
+        private readonly HashSet<(string, string)> _nullSafe = [];
         private readonly HashSet<string> _determined = new(StringComparer.OrdinalIgnoreCase);
 
-        public string MeasureAlias { get; }
+        /// Tabele iz kojih je mera. Obično jedna; za SUM(i.qty * p.price) dve (S1).
+        public IReadOnlyList<string> MeasureAliases { get; }
+        public string MeasureAlias => string.Join(", ", MeasureAliases);
         public QueryFacts Facts => _facts;
         public List<DerivationStep> Steps { get; } = [];
         public IEnumerable<string> Undetermined => _facts.Tables.Keys.Where(a => !_determined.Contains(a));
 
         public RowDetermination(QueryFacts facts, string measureAlias, IEnumerable<ColumnRef> groupKeys)
+            : this(facts, [measureAlias], groupKeys)
+        {
+        }
+
+        public RowDetermination(QueryFacts facts, IReadOnlyList<string> measureAliases, IEnumerable<ColumnRef> groupKeys)
         {
             _facts = facts;
-            MeasureAlias = measureAlias;
+            MeasureAliases = measureAliases;
+            foreach (var c in facts.NullSafe) _nullSafe.Add(Id(c));
 
             // Kolona iz jednakosti ne može biti NULL u redu koji je preživeo JOIN/WHERE.
             foreach (var c in facts.NotNull) _notNull.Add(Id(c));
@@ -131,7 +203,9 @@ namespace GrainCompiler.Core.Semantics
             foreach (var g in groupKeys)
                 if (facts.ColumnOf(g).HasBinaryCollation) Learn(Id(g), "ključ grupe");
 
-            MarkDetermined(measureAlias, "red mere");
+            // Red mere je kombinacija po jednog reda iz svake tabele mere.
+            foreach (var alias in measureAliases)
+                MarkDetermined(alias, "red mere");
 
             bool changed;
             do
@@ -142,11 +216,18 @@ namespace GrainCompiler.Core.Semantics
                     if (_known.ContainsKey(Id(l))) changed |= Learn(Id(r), $"{Show(l)} = {Show(r)}");
                     if (_known.ContainsKey(Id(r))) changed |= Learn(Id(l), $"{Show(l)} = {Show(r)}");
                 }
+                foreach (var (from, to) in facts.DirectedEqualities)
+                {
+                    if (_known.ContainsKey(Id(from))) changed |= Learn(Id(to), $"{Show(to)} = {Show(from)} (LEFT JOIN)");
+                }
 
                 foreach (var (alias, table) in facts.Tables)
                 {
                     if (_determined.Contains(alias)) continue;
-                    var key = table.Keys.FirstOrDefault(k => k.Columns.All(c => IsFixed(alias, table, c)));
+                    // Jači dokaz prvo: ako tabelu određuje i PK i ključ viđen samo u podacima, koristi PK.
+                    var key = table.Keys.Where(k => k.Usable)
+                                        .OrderBy(k => k.Evidence == EvidenceLevel.Enforced ? 0 : 1)
+                                        .FirstOrDefault(k => k.Columns.All(c => IsFixed(alias, table, c)));
                     if (key is null) continue;
 
                     var because = key.Columns.Select(c => $"{alias}.{c}: {_known[Id(alias, c)]}").ToList();
@@ -167,7 +248,8 @@ namespace GrainCompiler.Core.Semantics
         // UNIQUE dozvoljava više NULL-ova, pa nullable kolona važi samo ako je NULL već isključen.
         private bool IsFixed(string alias, TableInfo table, string column) =>
             _known.ContainsKey(Id(alias, column)) &&
-            (_notNull.Contains(Id(alias, column)) || !table.FindColumn(column)!.IsNullable);
+            (_notNull.Contains(Id(alias, column)) || _nullSafe.Contains(Id(alias, column))
+             || !table.FindColumn(column)!.IsNullable);
 
         private void MarkDetermined(string alias, string reason)
         {
