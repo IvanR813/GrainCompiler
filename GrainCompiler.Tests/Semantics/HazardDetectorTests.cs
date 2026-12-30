@@ -191,14 +191,15 @@ public class HazardDetectorTests
     }
 
     [Fact]
-    public void CountStar_IsUnknown_BecauseThereIsNoMeasureColumn()
+    public void CountStar_CountsTheTableThatDeterminesAllOthers()
     {
         var input = Join(Scan("customer", "c"), Scan("orders", "o"), Eq(Col("o", "customer_id"), Col("c", "id")));
         var plan = AggregateOver(input, [Col("c", "id")], new AggregateExpr { Kind = AggregateKind.CountStar });
 
-        var finding = Assert.Single(Detect(CustomerCatalog(), plan));
+        var finding = Assert.Single(new HazardDetector().Detect(plan, CustomerCatalog()));
 
-        Assert.Equal(VerdictKind.Unknown, finding.Kind);
+        Assert.Equal(VerdictKind.Safe, finding.Kind);
+        Assert.Equal(["o"], finding.MeasureTables!);
     }
 
     // ---- Otporni agregati i prazni slučajevi ----

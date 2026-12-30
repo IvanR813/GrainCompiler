@@ -3,51 +3,69 @@ using GrainCompiler.Core.Pipeline;
 using Microsoft.Data.Sqlite;
 
 // Upotreba:
-//   grain <baza.db> <upit.sql>      [--mode explain|repair|reject] [--dbs 200] [--seed 1]
+//   grain <baza.db> <upit.sql>      [opcije]
 //   grain <baza.db> -e "SELECT ..." [opcije]
 //   grain <sema.sql> <upit.sql>     [opcije]   (CREATE/INSERT skripta se izvrši u memoriji)
 //   grain                           demo na ugrađenoj bazi
 //
-// Izlazni kod: 0 u redu, 1 problem, 2 odbijeno (reject), 3 nepodržano, 4 neispravan upit.
-// U repair režimu na standardni izlaz ide SAMO ispravljen SQL (da može da se preusmeri u fajl),
-// a izveštaj ide na standardni izlaz za greške.
+// Opcije:
+//   --mode explain|repair|reject    šta raditi kad upit nije bezbedan (podrazumevano explain)
+//   --json                          izveštaj kao JSON (za CI i skripte)
+//   --discover-keys                 traži ključeve i u podacima
+//   --key "tabela: kolona, kolona"  ključ koji ti tvrdiš; može više puta
+//   --cost                          među proverenim popravkama biraj najjeftiniju
+//   --dbs N, --seed N               broj test baza i početna vrednost generatora
+//
+// Izlazni kod: 0 u redu, 1 problem, 2 odbijeno (reject), 3 nepodržano, 4 neispravan upit ili poziv.
+// U repair režimu bez --json na standardni izlaz ide SAMO ispravljen SQL (da može da se preusmeri u
+// fajl), a izveštaj ide na standardni izlaz za greške.
 
+Console.OutputEncoding = new System.Text.UTF8Encoding(false);   // da se č, ć i × vide i u Windows konzoli
+
+Arguments arguments;
 try
 {
-    var options = Options.Parse(args);
-    if (options is null)
-    {
-        Console.Error.WriteLine("Upotreba: grain <baza.db | sema.sql> (<upit.sql> | -e \"SQL\") [--mode explain|repair|reject] [--dbs N] [--seed N]");
-        return 4;
-    }
-
-    using var db = options.DatabasePath is null ? Demo.Open() : OpenSource(options.DatabasePath);
-    var pipeline = new GrainCompilerPipeline(new PipelineOptions { Databases = options.Databases, Seed = options.Seed });
-    var result = pipeline.Compile(db, options.Sql);
-    var report = ExplainFormatter.Format(result);
-
-    if (options.Mode == CompileMode.Repair && result.Chosen is not null)
-    {
-        Console.Error.WriteLine(report);
-        Console.WriteLine(result.Chosen.Candidate.Sql);
-    }
-    else
-    {
-        Console.WriteLine(report);
-    }
-
-    return result.ExitCode(options.Mode);
+    arguments = Arguments.Parse(args);
 }
-catch (Exception e) when (e is IOException or SqliteException or FormatException)
+catch (ArgumentException e)
 {
-    Console.Error.WriteLine($"GREŠKA: {e.Message}");
+    Console.Error.WriteLine(e.Message);
+    Console.Error.WriteLine("Upotreba: grain <baza.db | sema.sql> (<upit.sql> | -e \"SQL\") [--mode explain|repair|reject] [--json] " +
+                            "[--discover-keys] [--key \"tabela: kolona\"] [--cost] [--dbs N] [--seed N]");
     return 4;
 }
 
+SqliteConnection opened;
+try
+{
+    opened = arguments.DatabasePath is null ? Demo.Open() : OpenSource(arguments.DatabasePath);
+}
+catch (SqliteException e)
+{
+    Console.Error.WriteLine($"Baza ne može da se otvori: {e.Message}");
+    return 4;
+}
+using var db = opened;
+var result = new GrainCompilerPipeline(arguments.Pipeline).Compile(db, arguments.Sql);
+
+if (arguments.Json)
+{
+    Console.WriteLine(JsonReport.Write(result, arguments.Mode));
+}
+else if (arguments.Mode == CompileMode.Repair && result.Chosen is not null)
+{
+    Console.Error.WriteLine(ExplainFormatter.Format(result));
+    Console.WriteLine(result.Chosen.Candidate.Sql);
+}
+else
+{
+    Console.WriteLine(ExplainFormatter.Format(result));
+}
+
+return result.ExitCode(arguments.Mode);
+
 static SqliteConnection OpenSource(string path)
 {
-    if (!File.Exists(path))
-        throw new FileNotFoundException($"Fajl ne postoji: {Path.GetFullPath(path)}");
     if (path.EndsWith(".sql", StringComparison.OrdinalIgnoreCase))
     {
         var memory = new SqliteConnection("Data Source=:memory:");
@@ -58,50 +76,113 @@ static SqliteConnection OpenSource(string path)
         return memory;
     }
 
-    var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-    {
-        DataSource = path,
-        Mode = SqliteOpenMode.ReadOnly
-    }.ToString());
+    var builder = new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadOnly };
+    var connection = new SqliteConnection(builder.ToString());
     connection.Open();
     return connection;
 }
 
-sealed record Options(string? DatabasePath, string Sql, CompileMode Mode, int Databases, int Seed)
+/// Pročitani argumenti komandne linije.
+sealed class Arguments
 {
-    public static Options? Parse(string[] args)
-    {
-        if (args.Length == 0)
-            return new Options(null, Demo.Query, CompileMode.Repair, 200, 1);
+    public string? DatabasePath { get; private set; }
+    public string Sql { get; private set; } = "";
+    public CompileMode Mode { get; private set; } = CompileMode.Explain;
+    public bool Json { get; private set; }
+    public PipelineOptions Pipeline { get; private set; } = new();
 
-        string? path = null, sql = null;
-        var mode = CompileMode.Explain;
-        int databases = 200, seed = 1;
+    public static Arguments Parse(string[] args)
+    {
+        var result = new Arguments();
+        if (args.Length == 0)
+        {
+            result.Sql = Demo.Query;
+            result.Mode = CompileMode.Repair;
+            return result;
+        }
+
+        string? sql = null;
+        var databases = 200;
+        var seed = 1;
+        var discoverKeys = false;
+        var chooseByCost = false;
+        var keys = new Dictionary<string, List<string[]>>(StringComparer.OrdinalIgnoreCase);
 
         for (var i = 0; i < args.Length; i++)
         {
+            // Vrednost opcije je sledeći argument; i se pomera da ga petlja ne bi pročitala još jednom.
+            string Next()
+            {
+                if (i + 1 >= args.Length) throw new ArgumentException($"Opcija {args[i]} traži vrednost.");
+                i++;
+                return args[i];
+            }
+
             switch (args[i])
             {
-                case "-e" when i + 1 < args.Length: sql = args[++i]; break;
-                case "--mode" when i + 1 < args.Length:
-                    mode = args[++i] switch
-                    {
-                        "repair" => CompileMode.Repair,
-                        "reject" => CompileMode.Reject,
-                        _ => CompileMode.Explain
-                    };
-                    break;
-                case "--dbs" when i + 1 < args.Length: databases = int.Parse(args[++i]); break;
-                case "--seed" when i + 1 < args.Length: seed = int.Parse(args[++i]); break;
+                case "-e": sql = Next(); break;
+                case "--mode": result.Mode = ParseMode(Next()); break;
+                case "--json": result.Json = true; break;
+                case "--discover-keys": discoverKeys = true; break;
+                case "--cost": chooseByCost = true; break;
+                case "--dbs": databases = ParseNumber(Next()); break;
+                case "--seed": seed = ParseNumber(Next()); break;
+                case "--key": AddKey(keys, Next()); break;
                 default:
-                    if (path is null) path = args[i];
-                    else if (sql is null) sql = File.ReadAllText(args[i]);
-                    else return null;
+                    if (args[i].StartsWith("--")) throw new ArgumentException($"Nepoznata opcija {args[i]}.");
+                    if (result.DatabasePath is null) result.DatabasePath = args[i];
+                    else if (sql is null) sql = ReadFile(args[i]);
+                    else throw new ArgumentException($"Višak argumenata: {args[i]}");
                     break;
             }
         }
 
-        return path is null || sql is null ? null : new Options(path, sql, mode, databases, seed);
+        if (result.DatabasePath is null || sql is null) throw new ArgumentException("Nedostaje baza ili upit.");
+        if (!File.Exists(result.DatabasePath)) throw new ArgumentException($"Baza ne postoji: {result.DatabasePath}");
+
+        result.Sql = sql;
+        result.Pipeline = new PipelineOptions
+        {
+            Databases = databases,
+            Seed = seed,
+            DiscoverKeys = discoverKeys,
+            ChooseByCost = chooseByCost,
+            DeclaredKeys = keys.Count == 0
+                ? null
+                : keys.ToDictionary(k => k.Key, k => (IReadOnlyList<string[]>)k.Value, StringComparer.OrdinalIgnoreCase)
+        };
+        return result;
+    }
+
+    private static CompileMode ParseMode(string text) => text switch
+    {
+        "explain" => CompileMode.Explain,
+        "repair" => CompileMode.Repair,
+        "reject" => CompileMode.Reject,
+        _ => throw new ArgumentException($"Nepoznat režim '{text}'.")   // tiho vraćanje na explain bi u CI-ju bilo opasno
+    };
+
+    private static int ParseNumber(string text) =>
+        int.TryParse(text, out var number) && number > 0
+            ? number
+            : throw new ArgumentException($"Očekivan je pozitivan broj, dobijeno '{text}'.");
+
+    private static string ReadFile(string path) =>
+        File.Exists(path) ? File.ReadAllText(path) : throw new ArgumentException($"Fajl sa upitom ne postoji: {path}");
+
+    /// "region: code" ili "items: order_id, product_id".
+    private static void AddKey(Dictionary<string, List<string[]>> keys, string text)
+    {
+        var colon = text.IndexOf(':');
+        var columns = colon < 0
+            ? []
+            : text[(colon + 1)..].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (columns.Length == 0)
+            throw new ArgumentException($"--key očekuje \"tabela: kolona, kolona\", dobijeno \"{text}\".");
+
+        var table = text[..colon].Trim();
+        if (!keys.ContainsKey(table)) keys[table] = [];
+        keys[table].Add(columns);
     }
 }
 

@@ -18,7 +18,7 @@ namespace GrainCompiler.Core.Rewrite
     ///  1. postoji centralna tabela C; svi ključevi grupe su iz C;
     ///  2. svaki uslov dira jednu tabelu, ili je tačna jednakost između C i jedne grane;
     ///  3. za svaku granu T, kolone iz C u njenim jednakostima sadrže ključ od C
-    ///     (svaki red grane pripada najviše jednom redu centra — inače bi se zbir grane delio na više redova);
+    ///     (svaki red grane pripada najviše jednom redu centra - inače bi se zbir grane delio na više redova);
     ///  4. agregat nad granom mora moći da se složi iz delova: SUM, COUNT, AVG, MIN, MAX (ne DISTINCT varijante).
     ///
     /// Dve ispravke u odnosu na primer iz §18 specifikacije (P6):
@@ -98,7 +98,7 @@ namespace GrainCompiler.Core.Rewrite
                 if (edges[branch].Count == 0)
                     return No($"tabela '{branch}' nije spojena sa centrom '{center}' jednakošću");
                 var centerColumns = edges[branch].Select(e => e.Center.Column);
-                if (!centerTable.IsUniqueOn(centerColumns))
+                if (!centerTable.IsProvenUniqueOn(centerColumns))
                     return No($"spoj '{branch}' sa '{center}' ne ide preko ključa tabele '{center}'");
             }
 
@@ -163,7 +163,7 @@ namespace GrainCompiler.Core.Rewrite
                     text = SqlWriter.Column(context.GroupKeys![context.GroupIndexOf(column)]);
                 else
                     return No("SELECT stavka nije ni ključ grupe ni agregat");
-                items.Add(item.Alias is null ? text : $"{text} AS {SqlWriter.Name(item.Alias)}");
+                items.Add(SqlWriter.WithAlias(text, item.Alias));
             }
 
             sql.Append("SELECT ").Append(string.Join(", ", items));

@@ -5,7 +5,12 @@ using GrainCompiler.Core.Semantics;
 namespace GrainCompiler.Core.Rewrite
 {
     /// <summary>Jedan predlog ispravljenog upita. Sql je gotov tekst koji se može izvršiti.</summary>
-    public sealed record RewriteCandidate(string Strategy, string Sql, string Description);
+    public sealed record RewriteCandidate(string Strategy, string Sql, string Description)
+    {
+        /// Upit koji se poredi sa tačnim rezultatom: isti kao Sql, ali bez ORDER BY i LIMIT i sa vidljivim
+        /// kolonama za sortiranje. Uz iste vrednosti u njima, i prikaz je isti.
+        public string CheckedSql { get; init; } = Sql;
+    }
 
     /// <summary>Ishod jednog pokušaja: ili kandidat, ili razlog zašto strategija ne može da se primeni.</summary>
     public sealed record RewriteResult(string Strategy, RewriteCandidate? Candidate, string? NotApplicableReason)
@@ -72,15 +77,20 @@ namespace GrainCompiler.Core.Rewrite
         }
 
         /// <summary>
-        /// Kolone koje jednoznačno određuju red tabele i nikad nisu NULL: prvi ključ čije su sve kolone
-        /// NOT NULL. Ako takvog nema, SQLite-ov rowid (radi za svaku tabelu koja nije WITHOUT ROWID, a
+        /// Kolone koje jednoznačno određuju red tabele i nikad nisu NULL: prvi ključ koji baza garantuje i
+        /// čije su sve kolone NOT NULL. Ključ viđen samo u podacima se ne koristi: popravka ne sme da
+        /// zavisi od pretpostavke. Ako takvog nema, SQLite-ov rowid (radi za svaku tabelu koja nije WITHOUT ROWID, a
         /// WITHOUT ROWID tabela uvek ima PK koji je NOT NULL, pa tu ne stižemo).
         /// </summary>
-        public IReadOnlyList<string> IdentityColumns(string alias)
+        ///
+        /// Rezultat bloka nema rowid. Ako nema ni ključ, isti red ne može da se prepozna: vraća se null.
+        public IReadOnlyList<string>? IdentityColumns(string alias)
         {
             var table = Facts.Tables[alias];
-            var key = table.Keys.FirstOrDefault(k => k.Columns.All(c => !table.FindColumn(c)!.IsNullable));
-            return key?.Columns ?? ["rowid"];
+            var key = table.Keys.FirstOrDefault(
+                k => k.Proven && (k.NullSafe || k.Columns.All(c => !table.FindColumn(c)!.IsNullable)));
+            if (key is not null) return key.Columns;
+            return table.IsDerived ? null : ["rowid"];
         }
 
         public static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);

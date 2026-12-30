@@ -1,4 +1,4 @@
-using GrainCompiler.Web;
+﻿using GrainCompiler.Web;
 
 // Pokretanje: dotnet run --project GrainCompiler.Web
 var builder = WebApplication.CreateBuilder(args);
@@ -13,8 +13,8 @@ app.UseDefaultFiles();   // "/" vraća wwwroot/index.html
 app.UseStaticFiles();
 
 app.MapGet("/api/primeri", () => new { sema = Primeri.Sema, upiti = Primeri.Upiti });
-app.MapPost("/api/analiza", (Zahtev zahtev) => Analiza.Pokreni(zahtev.Sema ?? "", zahtev.Sql ?? ""));
+app.MapPost("/api/analiza", (Zahtev zahtev) => Analiza.Pokreni(zahtev.Sema ?? "", zahtev.Sql ?? "", zahtev.TraziKljuceve));
 
 app.Run();
 
-public sealed record Zahtev(string? Sema, string? Sql);
+public sealed record Zahtev(string? Sema, string? Sql, bool TraziKljuceve = false);

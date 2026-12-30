@@ -53,18 +53,18 @@ public class RelNodeBuilderRound3Tests
         Assert.Throws<NotSupportedException>(() => BuildPlan($"SELECT c.id, SUM(o.amount) {JoinPart}"));
     }
 
-    // Ranije: funkcija bez GROUP BY-a je tiho preskakana i ProjectNode je ostajao prazan.
+    // Obična funkcija ostaje u planu kao izraz sa spiskom kolona (ranije je bila odbijena).
     [Fact]
-    public void NonAggregateFunction_ThrowsInsteadOfBeingSkipped()
+    public void NonAggregateFunction_StaysInPlanAsExpression()
     {
-        var ex = Assert.Throws<NotSupportedException>(() => BuildPlan("SELECT UPPER(name) FROM customer"));
-        Assert.Contains("UPPER", ex.Message);
+        var project = Assert.IsType<ProjectNode>(BuildPlan("SELECT UPPER(name) FROM customer"));
+        var expr = Assert.IsType<OpaqueExpr>(Assert.IsType<ExprOutput>(project.Items[0]).Expr);
+        Assert.Equal("name", expr.Columns[0].Column);
     }
 
     // ---- Problem 12: nepodržane klauze ----
 
     [Theory]
-    [InlineData("SELECT DISTINCT id FROM customer", "DISTINCT")]
     [InlineData("SELECT c.id, SUM(o.amount) FROM customer c JOIN orders o ON o.customer_id = c.id GROUP BY c.id HAVING SUM(o.amount) > 10", "HAVING")]
     [InlineData("SELECT id FROM customer ORDER BY id", "ORDER BY")]
     [InlineData("SELECT id FROM customer LIMIT 5", "LIMIT")]
@@ -108,7 +108,7 @@ public class RelNodeBuilderRound3Tests
     [Fact]
     public void QuotedTableAndAlias_AreUnquoted_AndKeepTheirCase()
     {
-        // Ako ovaj test prođe i PRE popravke, ToString() već skida navodnike — popravka je bezopasna.
+        // Ako ovaj test prođe i PRE popravke, ToString() već skida navodnike - popravka je bezopasna.
         var plan = BuildPlan("SELECT id FROM \"Customer\" AS \"C\"");
 
         var scan = Assert.IsType<ScanNode>(Assert.IsType<ProjectNode>(plan).Input);

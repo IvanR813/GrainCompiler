@@ -17,8 +17,10 @@ namespace GrainCompiler.Core.Catalog
         public const int MinimumRows = 20;
 
         public static SchemaCatalog Discover(SqliteConnection db, SchemaCatalog catalog,
-                                             IReadOnlyDictionary<string, IReadOnlyList<string[]>>? declared = null)
+                                             IReadOnlyDictionary<string, IReadOnlyList<string[]>>? declared = null,
+                                             bool readFromData = true)
         {
+            EnsureDeclaredExist(catalog, declared);
             var tables = new Dictionary<string, TableInfo>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var table in catalog.Tables.Values)
@@ -40,7 +42,7 @@ namespace GrainCompiler.Core.Catalog
 
                 // Ključevi iz podataka: pojedinačne kolone, pa parovi, ali samo ako tabela nije već
                 // pokrivena užim ključem (nadskup ključa ne donosi ništa novo).
-                if (RowCount(db, table.Name) >= MinimumRows)
+                if (readFromData && RowCount(db, table.Name) >= MinimumRows)
                 {
                     var candidates = table.Columns.Select(c => new[] { c.Name })
                         .Concat(from a in table.Columns
@@ -62,7 +64,22 @@ namespace GrainCompiler.Core.Catalog
             return new SchemaCatalog { Tables = tables, ForeignKeysEnforced = catalog.ForeignKeysEnforced };
         }
 
-        private static bool IsUniqueAndNotNull(SqliteConnection db, string table, IReadOnlyList<string> columns)
+        /// SQLite ime pod navodnicima koje ne postoji čita kao TEKST, pa bi greška u kucanju prošla tiho.
+        private static void EnsureDeclaredExist(SchemaCatalog catalog,
+                                                IReadOnlyDictionary<string, IReadOnlyList<string[]>>? declared)
+        {
+            if (declared is null) return;
+            foreach (var (tableName, keys) in declared)
+            {
+                if (!catalog.Tables.TryGetValue(tableName, out var table))
+                    throw new InvalidOperationException($"Ključ je naveden za tabelu '{tableName}', a ona ne postoji.");
+                foreach (var column in keys.SelectMany(k => k))
+                    if (table.FindColumn(column) is null)
+                        throw new InvalidOperationException($"Tabela '{tableName}' nema kolonu '{column}'.");
+            }
+        }
+
+        public static bool IsUniqueAndNotNull(SqliteConnection db, string table, IReadOnlyList<string> columns)
         {
             var list = string.Join(", ", columns.Select(Quote));
             var notNull = string.Join(" AND ", columns.Select(c => $"{Quote(c)} IS NOT NULL"));
@@ -74,7 +91,7 @@ namespace GrainCompiler.Core.Catalog
             return Convert.ToInt64(cmd.ExecuteScalar()) == 1;
         }
 
-        private static long RowCount(SqliteConnection db, string table)
+        public static long RowCount(SqliteConnection db, string table)
         {
             using var cmd = db.CreateCommand();
             cmd.CommandText = $"SELECT COUNT(*) FROM {Quote(table)}";

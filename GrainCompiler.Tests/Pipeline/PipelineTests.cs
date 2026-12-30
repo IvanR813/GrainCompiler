@@ -62,14 +62,16 @@ public class PipelineTests
     [Theory]
     [InlineData("SELECT c.id, SUM(o.amount), SUM(p.amount) FROM customer c JOIN orders o ON o.customer_id = c.id JOIN payments p ON p.customer_id = c.id WHERE p.id = 7 GROUP BY c.id", CompileStatus.Hazard)]
     [InlineData("SELECT c.id, SUM(o.amount) FROM customer c JOIN orders o ON o.customer_id = c.id JOIN payments p ON p.customer_id = c.id WHERE p.id = 7 GROUP BY c.id", CompileStatus.Safe)]
-    [InlineData("SELECT c.id, COUNT(*) FROM customer c JOIN orders o ON o.customer_id = c.id GROUP BY c.id", CompileStatus.Unknown)]
+    [InlineData("SELECT c.id, COUNT(*) FROM customer c JOIN orders o ON o.customer_id = c.id GROUP BY c.id", CompileStatus.Safe)]
+    [InlineData("SELECT c.id, COUNT(*) FROM customer c JOIN orders o ON o.customer_id = c.id JOIN payments p ON p.customer_id = c.id GROUP BY c.id", CompileStatus.Unknown)]
+    [InlineData("SELECT c.id, COUNT(*) FROM customer c LEFT JOIN orders o ON o.customer_id = c.id GROUP BY c.id", CompileStatus.Unknown)]
     [InlineData("SELECT c.id, SUM(o.amount) FROM customer c LEFT JOIN orders o ON o.customer_id = c.id GROUP BY c.id", CompileStatus.Safe)]
     [InlineData("SELECT c.name, SUM(c.credit_limit) FROM customer c LEFT JOIN orders o ON o.customer_id = c.id GROUP BY c.name", CompileStatus.Hazard)]
     [InlineData("SELECT c.id, SUM(o.amount) FROM customer c RIGHT JOIN orders o ON o.customer_id = c.id GROUP BY c.id", CompileStatus.Unsupported)]
     [InlineData("SELECT o.id, SUM(i.qty * o.amount) FROM orders o JOIN items i ON i.order_id = o.id GROUP BY o.id", CompileStatus.Safe)]
     [InlineData("SELECT c.id, SUM(i.qty * o.amount) FROM customer c JOIN orders o ON o.customer_id = c.id JOIN items i ON i.order_id = o.id JOIN payments p ON p.customer_id = c.id GROUP BY c.id", CompileStatus.Hazard)]
     [InlineData("SELECT c.id, SUM(o.nema) FROM customer c JOIN orders o ON o.customer_id = c.id GROUP BY c.id", CompileStatus.Invalid)]
-    [InlineData("SELECT c.id, SUM(o.amount) FROM customer c JOIN orders o ON o.customer_id = c.id GROUP BY c.id ORDER BY c.id", CompileStatus.Unsupported)]
+    [InlineData("SELECT c.id, SUM(o.amount) FROM customer c JOIN orders o ON o.customer_id = c.id GROUP BY c.id ORDER BY c.id", CompileStatus.Safe)]
     public void Status(string sql, CompileStatus expected) =>
         Assert.Equal(expected, Compile(sql).Status);
 }

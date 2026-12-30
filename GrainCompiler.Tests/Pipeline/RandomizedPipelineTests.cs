@@ -61,8 +61,7 @@ public class RandomizedPipelineTests
 
             // Nezavisna provera: drugačiji seed i više baza nego u pipeline-u.
             var statement = new SqlFrontend().Parse(sql);
-            var plan = new RelNodeBuilder().Build(statement);
-            var verifier = new Verifier(new TestDatabaseFactory(db, catalog), new Oracle(statement, plan, catalog),
+            var verifier = new Verifier(new TestDatabaseFactory(db, catalog), new Oracle(statement, catalog),
                                         catalog, databases: 150, seed: seed * 1000 + total);
 
             if (result.Status == CompileStatus.Safe)

@@ -52,6 +52,14 @@ namespace GrainCompiler.Core.Ir
         public IReadOnlyList<ColumnRef> Columns { get; init; } = [];
     }
 
+    /// Izraz koji analiza ne razume, ali zna koje kolone koristi: CASE WHEN ..., CAST(...), ROUND(...), a || b.
+    /// Za razliku od Arithmetic, za njega NE znamo da je NULL kad je neka kolona NULL.
+    public sealed class OpaqueExpr : Expr
+    {
+        public required string Sql { get; init; }
+        public IReadOnlyList<ColumnRef> Columns { get; init; } = [];
+    }
+
     public sealed class InList : Expr
     {
         public required Expr Target { get; init; }

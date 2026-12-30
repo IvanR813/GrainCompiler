@@ -36,18 +36,21 @@ namespace GrainCompiler.Core.Verify
     public sealed class Verifier
     {
         private readonly TestDatabaseFactory _factory;
-        private readonly Oracle _oracle;
+        private readonly IOracle _oracle;
         private readonly SchemaCatalog _catalog;
         private readonly int _databases;
         private readonly int _seed;
+        private readonly QueryShape? _shape;
 
-        public Verifier(TestDatabaseFactory factory, Oracle oracle, SchemaCatalog catalog, int databases = 200, int seed = 1)
+        public Verifier(TestDatabaseFactory factory, IOracle oracle, SchemaCatalog catalog, int databases = 200, int seed = 1,
+                        QueryShape? shape = null)
         {
             _factory = factory;
             _oracle = oracle;
             _catalog = catalog;
             _databases = databases;
             _seed = seed;
+            _shape = shape;
         }
 
         public VerificationOutcome Check(string sql)
@@ -56,7 +59,10 @@ namespace GrainCompiler.Core.Verify
 
             for (var i = 1; i <= _databases; i++)
             {
-                using var db = _factory.CreateRandom(random);
+                // Naizmenično: krojena po upitu (brzo nađe grešku), pa potpuno nasumična (nađe ono čega se nismo setili).
+                using var db = _shape is not null && i % 2 == 1
+                    ? _factory.CreateShaped(random, _shape)
+                    : _factory.CreateRandom(random);
                 try
                 {
                     if (!Differs(db, sql)) continue;

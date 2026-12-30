@@ -69,6 +69,7 @@ namespace GrainCompiler.Core.Rewrite
                     case Arithmetic a: Collect(a.Left); Collect(a.Right); break;
                     case Conjunction a: foreach (var i in a.Items) Collect(i); break;
                     case OpaquePredicate o: raw.AddRange(o.Columns); break;
+                    case OpaqueExpr o: raw.AddRange(o.Columns); break;
                 }
             }
         }

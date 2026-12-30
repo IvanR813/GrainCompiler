@@ -36,7 +36,7 @@ namespace GrainCompiler.Core.Verify
             // Ključevi koje baza ne sprovodi (Observed/Declared) dobijaju UNIQUE indeks u test bazama:
             // proveravamo popravku pod istom pretpostavkom pod kojom je presuda doneta (S2).
             foreach (var table in catalog.Tables.Values)
-                foreach (var key in table.Keys.Where(k => k.Usable && k.Evidence != EvidenceLevel.Enforced))
+                foreach (var key in table.Keys.Where(k => k.Usable && !k.Proven))
                     statements.Add($"CREATE UNIQUE INDEX IF NOT EXISTS {Quote("assumed_" + table.Name + "_" + string.Join("_", key.Columns))} " +
                                    $"ON {Quote(table.Name)} ({string.Join(", ", key.Columns.Select(Quote))})");
             _schemaSql = statements;
@@ -67,7 +67,19 @@ namespace GrainCompiler.Core.Verify
             return db;
         }
 
-        private static void InsertRandomRow(SqliteConnection db, TableInfo table, Random random)
+        /// Baza krojena po upitu (vidi QueryShape). Red koji krši neko ograničenje se preskače, kao i kod nasumične.
+        public SqliteConnection CreateShaped(Random random, QueryShape shape)
+        {
+            var db = CreateEmpty();
+            foreach (var (table, values) in shape.CreateRows(random))
+                InsertRow(db, table, values);
+            return db;
+        }
+
+        private static void InsertRandomRow(SqliteConnection db, TableInfo table, Random random) =>
+            InsertRow(db, table, table.Columns.Select(c => (object?)RandomValue(c, random)).ToArray());
+
+        private static void InsertRow(SqliteConnection db, TableInfo table, object?[] values)
         {
             using var cmd = db.CreateCommand();
             var names = table.Columns.Select(c => Quote(c.Name));
@@ -76,7 +88,7 @@ namespace GrainCompiler.Core.Verify
                               $"VALUES ({string.Join(", ", parameters)})";
 
             for (var i = 0; i < table.Columns.Count; i++)
-                cmd.Parameters.AddWithValue("@p" + i, RandomValue(table.Columns[i], random));
+                cmd.Parameters.AddWithValue("@p" + i, values[i] ?? DBNull.Value);
 
             cmd.ExecuteNonQuery();
         }
@@ -90,7 +102,7 @@ namespace GrainCompiler.Core.Verify
             return column.ComparisonGroup == ComparisonGroup.Text ? ((char)('a' + n - 1)).ToString() : n;
         }
 
-        /// Sadržaj baze kao INSERT iskazi — tako se kontraprimer prikazuje korisniku.
+        /// Sadržaj baze kao INSERT iskazi - tako se kontraprimer prikazuje korisniku.
         public string Dump(SqliteConnection db)
         {
             var text = new StringBuilder();

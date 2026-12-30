@@ -63,7 +63,15 @@ namespace GrainCompiler.Core.Codegen
                 AggregateOutput a => Aggregate(a.Aggregate),
                 _ => throw new NotSupportedException(item.GetType().Name)
             };
-            return item.Alias is null ? text : $"{text} AS {Name(item.Alias)}";
+            return WithAlias(text, item.Alias);
+        }
+
+        /// "c.id" + "id" ostaje "c.id", jer SQLite tu kolonu ionako zove id. Inače se dodaje AS.
+        public static string WithAlias(string text, string? alias)
+        {
+            if (alias is null || text == Name(alias) || text.EndsWith("." + Name(alias), StringComparison.Ordinal))
+                return text;
+            return $"{text} AS {Name(alias)}";
         }
 
         public static string Expr(Expr expr)
@@ -80,7 +88,10 @@ namespace GrainCompiler.Core.Codegen
                     return $"{Expr(comparison.Left)} {comparison.Op} {Expr(comparison.Right)}";
 
                 case Arithmetic arithmetic:
-                    return $"({Expr(arithmetic.Left)} {arithmetic.Op} {Expr(arithmetic.Right)})";
+                    return $"({Operand(arithmetic.Left)} {arithmetic.Op} {Operand(arithmetic.Right)})";
+
+                case OpaqueExpr opaqueExpr:
+                    return opaqueExpr.Sql;
 
                 case Conjunction conjunction:
                     return string.Join(" AND ", conjunction.Items.Select(Expr));
@@ -93,6 +104,8 @@ namespace GrainCompiler.Core.Codegen
                     throw new NotSupportedException($"SqlWriter ne zna da zapiše {expr.GetType().Name}.");
             }
         }
+
+        private static string Operand(Expr expr) => expr is OpaqueExpr ? $"({Expr(expr)})" : Expr(expr);
 
         public static string Column(ColumnRef column) =>
             column.Table is null ? Name(column.Column) : $"{Name(column.Table)}.{Name(column.Column)}";

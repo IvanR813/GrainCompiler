@@ -25,6 +25,9 @@ namespace GrainCompiler.Core.Rewrite
                 return No("nijedan agregat nema fan-out");
             if (context.GroupKeys is null)
                 return No("GROUP BY sadrži nešto što nije kolona");
+            // Bez poznate mere ne znamo ni koje tabele agregat koristi, pa ne smemo nijednu da izbacimo.
+            if (context.Verdicts.FirstOrDefault(v => v.Kind == VerdictKind.Unknown) is { } unknown)
+                return No($"{SqlWriter.Aggregate(unknown.Aggregate)}: mera nije poznata");
 
             var facts = context.Facts;
             var joins = Conjuncts.Flatten(context.Parts.Joins);
@@ -111,7 +114,10 @@ namespace GrainCompiler.Core.Rewrite
             var reduced = new ProjectNode { Input = aggregate, Items = context.Parts.Project.Items };
 
             // Isti detektor, nad smanjenim planom.
-            var stillFanOut = new HazardDetector().Detect(reduced, context.Catalog).Where(v => v.Kind == VerdictKind.FanOut).ToList();
+            var newVerdicts = new HazardDetector().Detect(reduced, context.Catalog);
+            if (newVerdicts.Any(v => v.Assumptions.Any()))
+                return No("popravka bi zavisila od ključa koji baza ne garantuje");
+            var stillFanOut = newVerdicts.Where(v => v.Kind == VerdictKind.FanOut).ToList();
             if (stillFanOut.Count > 0)
                 return No($"i bez tabela {string.Join(", ", removable)} ostaje fan-out ({stillFanOut[0].Explanation})");
 

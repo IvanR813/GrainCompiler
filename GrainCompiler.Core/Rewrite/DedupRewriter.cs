@@ -8,10 +8,13 @@ namespace GrainCompiler.Core.Rewrite
     /// <summary>
     /// Popravka "izbaci duplikate po ključu": doslovan zapis definicije tačnog rezultata u SQL-u.
     ///
-    ///   WITH base AS (SELECT ključevi grupe, ključ mere, mera FROM ...original... WHERE ...original...),
-    ///        a0   AS (SELECT g, SUM(m) FROM (SELECT DISTINCT g, k, m FROM base) GROUP BY g),
+    ///   WITH gc_base AS (SELECT ključevi grupe, ključ mere, mera FROM ...original... WHERE ...original...),
+    ///        gc_a0   AS (SELECT g, SUM(m) FROM (SELECT DISTINCT g, k, m FROM gc_base) GROUP BY g),
     ///        ...
-    ///   SELECT ... FROM groups JOIN a0 ON ... JOIN a1 ON ...
+    ///   SELECT ... FROM gc_groups JOIN gc_a0 ON ... JOIN gc_a1 ON ...
+    ///
+    /// Prefiks gc_ postoji da se imena ne bi poklopila sa korisnikovim tabelama i WITH delovima: da se
+    /// zove samo "base", upit nad tabelom "base" bi čitao sam sebe.
     ///
     /// Radi za svaki upit iz V1 fragmenta, bez uslova o obliku spajanja. Cena: base se računa ceo,
     /// pa je obično sporija od pre-agregacije.
@@ -45,13 +48,16 @@ namespace GrainCompiler.Core.Rewrite
                     return RewriteResult.NotApplicable(Name, $"{SqlWriter.Aggregate(aggregates[j])}: mera nije poznata");
                 baseColumns.Add($"{SqlWriter.Expr(measure)} AS m{j}");
 
-                if (verdict.Kind != VerdictKind.FanOut) continue;
+                // Bezbedan agregat se računa kao u originalu, ali samo ako dokaz ne zavisi od pretpostavke.
+                if (verdict.Kind != VerdictKind.FanOut && !verdict.Assumptions.Any()) continue;
 
                 // Identitet reda mere = ključevi SVIH tabela mere (S1: za i.qty * p.price to su ključ od i i ključ od p).
                 identity[j] = [];
                 foreach (var table in tables)
                 {
-                    foreach (var keyColumn in context.IdentityColumns(table))
+                    if (context.IdentityColumns(table) is not { } keyColumns)
+                        return RewriteResult.NotApplicable(Name, $"'{table}' nema ključ, pa se isti red ne može prepoznati");
+                    foreach (var keyColumn in keyColumns)
                     {
                         var name = $"k{j}_{identity[j].Count}";
                         baseColumns.Add($"{SqlWriter.Name(table)}.{SqlWriter.Name(keyColumn)} AS {name}");
@@ -61,7 +67,7 @@ namespace GrainCompiler.Core.Rewrite
             }
 
             var sql = new StringBuilder();
-            sql.Append("WITH base AS (\n  SELECT ");
+            sql.Append("WITH gc_base AS (\n  SELECT ");
             sql.Append(baseColumns.Count == 0 ? "1 AS one" : string.Join(", ", baseColumns));
             sql.Append("\n  FROM ").Append(SqlWriter.From(context.Parts.Joins).Replace("\n", "\n  "));
             if (context.Parts.Filter is { } filter)
@@ -77,9 +83,9 @@ namespace GrainCompiler.Core.Rewrite
             {
                 var call = SqlWriter.AggregateOver(aggregates[j], $"m{j}");
                 var source = identity.TryGetValue(j, out var keys)
-                    ? $"(SELECT DISTINCT {groupPrefix}{string.Join(", ", keys)}, m{j} FROM base)"   // svaki red mere jednom
-                    : "base";                                                                     // nema fan-out-a: kao original
-                sql.Append($",\na{j} AS (SELECT {groupPrefix}{call} AS v FROM {source}{groupBy})");
+                    ? $"(SELECT DISTINCT {string.Join(", ", g.Concat(keys).Append($"m{j}"))} FROM gc_base)"   // svaki red mere jednom
+                    : "gc_base";                                                                   // nema fan-out-a: kao original
+                sql.Append($",\ngc_a{j} AS (SELECT {groupPrefix}{call} AS v FROM {source}{groupBy})");
             }
 
             // ---- spoj: jedna vrsta po grupi
@@ -88,30 +94,30 @@ namespace GrainCompiler.Core.Rewrite
             {
                 string text;
                 if (item is AggregateOutput a)
-                    text = $"a{IndexOf(aggregates, a.Aggregate)}.v";
+                    text = $"gc_a{IndexOf(aggregates, a.Aggregate)}.v";
                 else if (item is ExprOutput { Expr: ColumnRef column } && context.GroupIndexOf(column) is var index and >= 0)
-                    text = $"groups.{g[index]}";
+                    text = $"gc_groups.{g[index]}";
                 else
                     return RewriteResult.NotApplicable(Name, "SELECT stavka nije ni ključ grupe ni agregat");
 
-                items.Add(item.Alias is null ? text : $"{text} AS {SqlWriter.Name(item.Alias)}");
+                items.Add(SqlWriter.WithAlias(text, item.Alias));
             }
 
             if (g.Count == 0)
             {
                 // Bez GROUP BY svaki a_j ima tačno jedan red, pa je njihov CROSS JOIN tačno jedan red.
                 sql.Append($"\nSELECT {string.Join(", ", items)}\nFROM ");
-                sql.Append(string.Join(" CROSS JOIN ", Enumerable.Range(0, aggregates.Count).Select(j => $"a{j}")));
+                sql.Append(string.Join(" CROSS JOIN ", Enumerable.Range(0, aggregates.Count).Select(j => $"gc_a{j}")));
             }
             else
             {
-                sql.Append($",\ngroups AS (SELECT DISTINCT {groupList} FROM base)");
-                sql.Append($"\nSELECT {string.Join(", ", items)}\nFROM groups");
+                sql.Append($",\ngc_groups AS (SELECT DISTINCT {groupList} FROM gc_base)");
+                sql.Append($"\nSELECT {string.Join(", ", items)}\nFROM gc_groups");
                 for (var j = 0; j < aggregates.Count; j++)
                 {
                     // IS umesto =: ključ grupe može biti NULL, a NULL = NULL nije tačno.
-                    var on = string.Join(" AND ", g.Select(x => $"a{j}.{x} IS groups.{x}"));
-                    sql.Append($"\nJOIN a{j} ON {on}");
+                    var on = string.Join(" AND ", g.Select(x => $"gc_a{j}.{x} IS gc_groups.{x}"));
+                    sql.Append($"\nJOIN gc_a{j} ON {on}");
                 }
             }
 

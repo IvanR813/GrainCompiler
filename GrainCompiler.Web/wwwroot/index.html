@@ -11,7 +11,7 @@
 <body>
   <header>
     <h1>GrainCompiler</h1>
-    <p>Proverava da li JOIN umnožava redove koje SUM sabira. Presudu donosi iz šeme, pre izvršavanja upita.</p>
+    <p>Proverava da li JOIN umnožava redove koje agregat sabira. Presudu donosi iz šeme, a uz problem daje i proveren ispravljen upit.</p>
   </header>
 
   <main>
@@ -21,6 +21,8 @@
 
       <label for="sql">Upit</label>
       <textarea id="sql" rows="9" spellcheck="false"></textarea>
+
+      <label class="izbor"><input type="checkbox" id="kljucevi"> Traži ključeve i u podacima (bar 20 redova)</label>
 
       <button type="submit">Analiziraj <kbd>Ctrl + Enter</kbd></button>
 
@@ -34,9 +36,9 @@
         <summary>Koji upiti su podržani</summary>
         <dl>
           <dt>Radi</dt>
-          <dd>jedan SELECT, INNER JOIN sa uslovom ON, WHERE, GROUP BY po kolonama, SUM(kolona), AS</dd>
+          <dd>SELECT, WITH i podupiti u FROM delu, INNER i LEFT JOIN sa uslovom ON, WHERE bez podupita, GROUP BY po kolonama, HAVING, ORDER BY, LIMIT, SUM, COUNT, AVG, MIN, MAX nad kolonom ili izrazom (i CASE), izrazi nad agregatima</dd>
           <dt>Još ne radi</dt>
-          <dd>LEFT JOIN, COUNT, AVG, HAVING, ORDER BY, LIMIT, DISTINCT, WITH, UNION, podupiti, prozorske funkcije, SUM nad izrazom</dd>
+          <dd>podupiti u WHERE delu, UNION, rekurzivni WITH, GROUP BY po izrazu, prozorske funkcije</dd>
         </dl>
         <p>Upit van ovog dela se odbija uz razlog. Nikad se ne proglašava bezbednim.</p>
       </details>

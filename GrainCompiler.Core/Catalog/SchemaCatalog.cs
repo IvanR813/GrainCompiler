@@ -17,13 +17,23 @@ namespace GrainCompiler.Core.Catalog
     ///  - imena u PRAGMA-ma idu pod navodnike;
     ///  - Tables je case-insensitive rečnik, ForeignKeyInfo.ToTable je kanonsko ime iz kataloga.
     ///
-    /// Čitanje je u DVA prolaza: (1) kolone + ključevi svih tabela, (2) FK-ovi — jer implicitna
+    /// Čitanje je u DVA prolaza: (1) kolone + ključevi svih tabela, (2) FK-ovi - jer implicitna
     /// meta FK-a (REFERENCES t) traži PK ciljne tabele, koja možda još nije pročitana.
     /// </summary>
     public sealed class SchemaCatalog
     {
         public IReadOnlyDictionary<string, TableInfo> Tables { get; init; } = null!;
         public bool ForeignKeysEnforced { get; init; }
+
+        /// Kopija kataloga sa još jednom tabelom. Postojeći katalog se ne menja.
+        public SchemaCatalog With(TableInfo table)
+        {
+            var tables = new Dictionary<string, TableInfo>(Tables, StringComparer.OrdinalIgnoreCase)
+            {
+                [table.Name] = table
+            };
+            return new SchemaCatalog { Tables = tables, ForeignKeysEnforced = ForeignKeysEnforced };
+        }
 
         public static SchemaCatalog FromSqlite(SqliteConnection connection)
         {
@@ -61,7 +71,7 @@ namespace GrainCompiler.Core.Catalog
                 Keys.FirstOrDefault(k => k.Kind == KeyKind.PrimaryKey)?.Columns ?? Array.Empty<string>();
         }
 
-        // Identifikator pod dvostrukim navodnicima (unutrašnji " se udvostručuje) — radi za
+        // Identifikator pod dvostrukim navodnicima (unutrašnji " se udvostručuje) - radi za
         // imena sa razmacima i rezervisanim rečima.
         private static string Quote(string identifier) =>
             "\"" + identifier.Replace("\"", "\"\"") + "\"";
@@ -114,7 +124,7 @@ namespace GrainCompiler.Core.Catalog
             // pk > 0 je 1-bazirana pozicija kolone u PK-u
             var pkColumns = raw.Where(c => c.Pk > 0).OrderBy(c => c.Pk).ToList();
 
-            // Problem 16: jedna kolona tipa tačno INTEGER u PK-u je alias za rowid — SQLite za nju
+            // Problem 16: jedna kolona tipa tačno INTEGER u PK-u je alias za rowid - SQLite za nju
             // javlja notnull = 0, ali ona ne može biti NULL.
             var hasRowidAlias = pkColumns.Count == 1
                 && string.Equals(pkColumns[0].Type, "INTEGER", StringComparison.OrdinalIgnoreCase)

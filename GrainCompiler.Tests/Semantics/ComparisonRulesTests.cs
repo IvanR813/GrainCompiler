@@ -32,6 +32,9 @@ public class ComparisonRulesTests
     [Theory]
     [InlineData("SELECT SUM(u.v) FROM use_nocase u JOIN code_bin b ON u.code = b.code", VerdictKind.FanOut)]
     [InlineData("SELECT SUM(u.v) FROM use_int u JOIN code_bin b ON u.code = b.code", VerdictKind.FanOut)]
+    // Obrnut smer: tekst određuje tačno jedan broj, pa numerički ključ JESTE određen.
+    [InlineData("SELECT SUM(u.v) FROM use_text u JOIN ev e ON e.id = u.code", VerdictKind.Safe)]
+    [InlineData("SELECT SUM(e.v) FROM ev e JOIN use_text u ON e.id = u.code", VerdictKind.FanOut)]
     [InlineData("SELECT SUM(u.v) FROM use_text u JOIN code_bin b ON u.code = b.code", VerdictKind.Safe)]
     [InlineData("SELECT d.id, SUM(e.v) FROM ev e JOIN desc_key d ON d.v > e.v GROUP BY d.id", VerdictKind.FanOut)]
     public void EqualityMustMeanTheSameValue(string sql, VerdictKind expected)

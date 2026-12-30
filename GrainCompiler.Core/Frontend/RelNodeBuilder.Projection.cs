@@ -11,7 +11,7 @@ namespace GrainCompiler.Core.Frontend
         /// "Otpakuje" SELECT listu u parove (izraz, alias), redom kojim su napisani. Stavka sa AS i bez AS
         /// daju isti izraz (problem 10). Sve što nije izraz (SELECT *, t.*) glasno pada.
         /// </summary>
-        private static List<(Expression Expression, string? Alias)> UnwrapProjection(IReadOnlyList<SelectItem> projection)
+        public static List<(Expression Expression, string? Alias)> UnwrapProjection(IReadOnlyList<SelectItem> projection)
         {
             var items = new List<(Expression, string?)>();
 
@@ -48,14 +48,14 @@ namespace GrainCompiler.Core.Frontend
 
             foreach (var (expression, alias) in selectItems)
             {
-                if (expression is Expression.Function)
+                if (ExpressionRewriter.IsAggregate(expression))
                 {
                     items.Add(new AggregateOutput { Aggregate = aggregates[nextAggregate], Alias = alias });
                     nextAggregate++;
                 }
                 else
                 {
-                    items.Add(new ExprOutput { Expr = BuildExpr(expression), Alias = alias });
+                    items.Add(new ExprOutput { Expr = BuildMeasure(expression), Alias = alias });
                 }
             }
 

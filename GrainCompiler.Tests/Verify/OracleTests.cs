@@ -18,7 +18,7 @@ public class OracleTests
         """;
 
     private static Oracle OracleFor(string sql, Microsoft.Data.Sqlite.SqliteConnection db) =>
-        new(new SqlFrontend().Parse(sql), BuildPlan(sql), SchemaCatalog.FromSqlite(db));
+        new(new SqlFrontend().Parse(sql), SchemaCatalog.FromSqlite(db));
 
     // "Gotovo kad" Koraka 5.
     [Fact]
