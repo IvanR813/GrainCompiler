@@ -20,12 +20,16 @@ namespace GrainCompiler.Core.Semantics
 
     /// <param name="MultipliedBy">Aliasi tabela koje mogu da ponove red mere (prazno osim za FanOut).</param>
     /// <param name="Steps">Koraci dokaza, redom kojim su tabele postale određene (za Explain).</param>
+    /// <param name="Measure">Razrešena kolona mere (sa prefiksom); null za COUNT(*) i Unknown.</param>
+    /// <param name="Proof">Ceo dokaz, da Explain može da pita i šta je bilo poznato o neodređenim tabelama.</param>
     public sealed record AggregateVerdict(
         AggregateExpr Aggregate,
         VerdictKind Kind,
         IReadOnlyList<string> MultipliedBy,
         IReadOnlyList<DerivationStep> Steps,
-        string Explanation);
+        string Explanation,
+        ColumnRef? Measure = null,
+        RowDetermination? Proof = null);
 
     public sealed class HazardDetector
     {
@@ -44,28 +48,33 @@ namespace GrainCompiler.Core.Semantics
 
         private static AggregateVerdict Check(AggregateExpr aggregate, IReadOnlyList<Expr> groupKeys, QueryFacts facts)
         {
-            if (!AggregateSensitivity.IsDuplicationSensitive(aggregate.Kind, aggregate.Distinct))
-                return new(aggregate, VerdictKind.Safe, [], [], "agregat nije osetljiv na dupliranje redova");
+            // COUNT(*) nema kolonu, pa nema ni "red mere": broji redove spoja.
+            if (aggregate.Kind == AggregateKind.CountStar)
+            {
+                if (facts.Tables.Count == 1)
+                    return new(aggregate, VerdictKind.Safe, [], [], "COUNT(*) nad jednom tabelom broji njene redove");
+                return Unknown(aggregate,
+                    "COUNT(*) broji redove spoja, a ne redove neke tabele; napiši COUNT(t.kolona) ili COUNT(DISTINCT t.kljuc)");
+            }
 
             if (aggregate.Argument is not ColumnRef argument)
                 return Unknown(aggregate, "argument nije prosta kolona, pa se mera ne može odrediti");
             if (facts.Resolve(argument) is not { Table: { } measure } column)
                 return Unknown(aggregate, $"kolona '{argument.Column}' ne postoji ili je dvosmislena");
 
+            if (!AggregateSensitivity.IsDuplicationSensitive(aggregate.Kind, aggregate.Distinct))
+                return new(aggregate, VerdictKind.Safe, [], [], "agregat nije osetljiv na dupliranje redova", column);
+
             // Ključ koji ne umemo da razrešimo se izostavlja: manje poznatih kolona = oprezniji zaključak.
             var keys = groupKeys.OfType<ColumnRef>().Select(facts.Resolve).OfType<ColumnRef>();
             var rows = new RowDetermination(facts, measure, keys);
             var multipliedBy = rows.Undetermined.ToList();
 
-            // Safe važi i bez nerazrešenog ključa, ali FanOut ne: možda bi baš taj ključ odredio tabelu.
-            if (multipliedBy.Count > 0 && groupKeys.Any(k => k is not ColumnRef c || facts.Resolve(c) is null))
-                return Unknown(aggregate, "GROUP BY sadrži alias ili izraz koji ne umem da razrešim");
-
             return multipliedBy.Count == 0
                 ? new(aggregate, VerdictKind.Safe, [], rows.Steps,
-                      $"svaki red tabele '{measure}' ulazi u svoju grupu najviše jednom")
+                      $"svaki red tabele '{measure}' ulazi u svoju grupu najviše jednom", column, rows)
                 : new(aggregate, VerdictKind.FanOut, multipliedBy, rows.Steps,
-                      $"{measure}.{column.Column} može da se ponovi zbog: {string.Join(", ", multipliedBy)}");
+                      $"{measure}.{column.Column} može da se ponovi zbog: {string.Join(", ", multipliedBy)}", column, rows);
         }
 
         private static AggregateVerdict Unknown(AggregateExpr aggregate, string reason) =>

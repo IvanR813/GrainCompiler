@@ -8,26 +8,22 @@ namespace GrainCompiler.Core.Frontend
     public sealed partial class RelNodeBuilder
     {
         /// <summary>
-        /// Jedno mesto koje "otpakuje" SELECT listu u izraze: stavka sa AS i bez AS
-        /// daju isti izraz (problem 10 — ranije je Build() gledao samo stavke bez imena,
-        /// pa je SUM(x) AS total nestajao). Sve što nije izraz (SELECT *, t.*) glasno pada.
-        ///
-        /// NAPOMENA (problem 11, za Korak 9): alias i redosled stavki se ovde gube;
-        /// to se rešava tek u Koraku 9.
+        /// "Otpakuje" SELECT listu u parove (izraz, alias), redom kojim su napisani. Stavka sa AS i bez AS
+        /// daju isti izraz (problem 10). Sve što nije izraz (SELECT *, t.*) glasno pada.
         /// </summary>
-        private static List<Expression> UnwrapProjection(IReadOnlyList<SelectItem> projection)
+        private static List<(Expression Expression, string? Alias)> UnwrapProjection(IReadOnlyList<SelectItem> projection)
         {
-            var expressions = new List<Expression>();
+            var items = new List<(Expression, string?)>();
 
             foreach (var item in projection)
             {
                 switch (item)
                 {
                     case SelectItem.UnnamedExpression(var expr):
-                        expressions.Add(expr);
+                        items.Add((expr, null));
                         break;
-                    case SelectItem.ExpressionWithAlias(var expr, _):
-                        expressions.Add(expr);
+                    case SelectItem.ExpressionWithAlias(var expr, var alias):
+                        items.Add((expr, alias.Value));
                         break;
                     default:
                         throw new NotSupportedException($"Projection stavka tipa '{item.GetType().Name}' je van podržanog §3.1 fragmenta " +
@@ -35,32 +31,35 @@ namespace GrainCompiler.Core.Frontend
                 }
             }
 
-            return expressions;
+            return items;
         }
 
         /// <summary>
-        /// ProjectNode čuva SAMO obične (neagregatne) kolone; agregati su u AggregateNode.Aggregates
-        /// (Expr nema slučaj za "izlaz agregata" — §5 specifikacije). Funkcije se ovde preskaču
-        /// bezbedno jer ih je Build() već prosledio BuildAggregate-u, koji baca grešku za sve što
-        /// nije podržani agregat.
+        /// Pravi ProjectNode koji čuva SVE stavke redom, sa aliasima (P10). Funkcije su već pretvorene u
+        /// AggregateExpr (lista <paramref name="aggregates"/> je istim redom), pa se ovde samo uparuju.
         /// </summary>
-        private ProjectNode BuildProjection(RelNode input, IReadOnlyList<Expression> selectExpressions)
+        private static ProjectNode BuildProjection(
+            RelNode input,
+            List<(Expression Expression, string? Alias)> selectItems,
+            List<AggregateExpr> aggregates)
         {
-            var columns = new List<Expr>();
+            var items = new List<OutputItem>();
+            var nextAggregate = 0;
 
-            foreach (var expression in selectExpressions)
+            foreach (var (expression, alias) in selectItems)
             {
                 if (expression is Expression.Function)
-                    continue;
-
-                columns.Add(BuildExpr(expression));
+                {
+                    items.Add(new AggregateOutput { Aggregate = aggregates[nextAggregate], Alias = alias });
+                    nextAggregate++;
+                }
+                else
+                {
+                    items.Add(new ExprOutput { Expr = BuildExpr(expression), Alias = alias });
+                }
             }
 
-            return new ProjectNode
-            {
-                Input = input,
-                Columns = columns
-            };
+            return new ProjectNode { Input = input, Items = items };
         }
     }
 }

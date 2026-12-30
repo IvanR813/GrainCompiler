@@ -35,10 +35,31 @@ namespace GrainCompiler.Core.Ir
         public required IReadOnlyList<Expr> GroupKeys { get; init; }
         public required IReadOnlyList<AggregateExpr> Aggregates { get; init; }
     }
+    /// Jedna stavka SELECT liste, redom kojim je napisana (P10).
+    public abstract class OutputItem
+    {
+        public string? Alias { get; init; }
+    }
+
+    /// Obična kolona (ili drugi izraz koji nije agregat).
+    public sealed class ExprOutput : OutputItem
+    {
+        public required Expr Expr { get; init; }
+    }
+
+    /// Agregat. Pokazuje na ISTI objekat koji je u AggregateNode.Aggregates, pa se poredi po referenci.
+    public sealed class AggregateOutput : OutputItem
+    {
+        public required AggregateExpr Aggregate { get; init; }
+    }
+
     public sealed class ProjectNode : RelNode
     {
         public required RelNode Input { get; init; }
-        public required IReadOnlyList<Expr> Columns { get; init; }
+        public required IReadOnlyList<OutputItem> Items { get; init; }
+
+        /// Samo neagregatne stavke; ostavljeno zbog starijih testova.
+        public IReadOnlyList<Expr> Columns => Items.OfType<ExprOutput>().Select(i => i.Expr).ToList();
     }
 
 }

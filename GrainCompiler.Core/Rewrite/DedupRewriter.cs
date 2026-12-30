@@ -1,0 +1,126 @@
+﻿using System.Text;
+using GrainCompiler.Core.Codegen;
+using GrainCompiler.Core.Ir;
+using GrainCompiler.Core.Semantics;
+
+namespace GrainCompiler.Core.Rewrite
+{
+    /// <summary>
+    /// Popravka "izbaci duplikate po ključu": doslovan zapis definicije tačnog rezultata u SQL-u.
+    ///
+    ///   WITH base AS (SELECT ključevi grupe, ključ mere, mera FROM ...original... WHERE ...original...),
+    ///        a0   AS (SELECT g, SUM(m) FROM (SELECT DISTINCT g, k, m FROM base) GROUP BY g),
+    ///        ...
+    ///   SELECT ... FROM groups JOIN a0 ON ... JOIN a1 ON ...
+    ///
+    /// Radi za svaki upit iz V1 fragmenta, bez uslova o obliku spajanja. Cena: base se računa ceo,
+    /// pa je obično sporija od pre-agregacije.
+    /// </summary>
+    public sealed class DedupRewriter : IRewriter
+    {
+        public string Name => "izbacivanje duplikata po ključu";
+
+        public RewriteResult Rewrite(RewriteContext context)
+        {
+            if (!context.Verdicts.Any(v => v.Kind == VerdictKind.FanOut))
+                return RewriteResult.NotApplicable(Name, "nijedan agregat nema fan-out");
+            if (context.GroupKeys is not { } groupKeys)
+                return RewriteResult.NotApplicable(Name, "GROUP BY sadrži nešto što nije kolona");
+
+            var aggregates = context.Aggregate.Aggregates;
+            var g = Enumerable.Range(0, groupKeys.Count).Select(i => $"g{i}").ToList();
+
+            // ---- base: sirovi redovi spoja, sa preimenovanim kolonama g0.., k0_0.., m0..
+            var baseColumns = new List<string>();
+            for (var i = 0; i < groupKeys.Count; i++)
+                baseColumns.Add($"{SqlWriter.Column(groupKeys[i])} AS {g[i]}");
+
+            var identity = new Dictionary<int, List<string>>();   // agregat j → imena kolona ključa mere
+            for (var j = 0; j < aggregates.Count; j++)
+            {
+                var verdict = context.VerdictFor(aggregates[j]);
+                if (aggregates[j].Kind == AggregateKind.CountStar) continue;
+
+                if (verdict.Measure is not { } measure)
+                    return RewriteResult.NotApplicable(Name, $"{SqlWriter.Aggregate(aggregates[j])}: mera nije poznata");
+                baseColumns.Add($"{SqlWriter.Column(measure)} AS m{j}");
+
+                if (verdict.Kind != VerdictKind.FanOut) continue;
+                identity[j] = [];
+                var keyColumns = context.IdentityColumns(measure.Table!);
+                for (var n = 0; n < keyColumns.Count; n++)
+                {
+                    var name = $"k{j}_{n}";
+                    baseColumns.Add($"{SqlWriter.Name(measure.Table!)}.{SqlWriter.Name(keyColumns[n])} AS {name}");
+                    identity[j].Add(name);
+                }
+            }
+
+            var sql = new StringBuilder();
+            sql.Append("WITH base AS (\n  SELECT ");
+            sql.Append(baseColumns.Count == 0 ? "1 AS one" : string.Join(", ", baseColumns));
+            sql.Append("\n  FROM ").Append(SqlWriter.From(context.Parts.Joins).Replace("\n", "\n  "));
+            if (context.Parts.Filter is { } filter)
+                sql.Append("\n  WHERE ").Append(SqlWriter.Expr(filter.Predicate));
+            sql.Append("\n)");
+
+            // ---- jedan CTE po agregatu
+            var groupList = string.Join(", ", g);
+            var groupPrefix = g.Count == 0 ? "" : groupList + ", ";
+            var groupBy = g.Count == 0 ? "" : $" GROUP BY {groupList}";
+
+            for (var j = 0; j < aggregates.Count; j++)
+            {
+                var call = SqlWriter.AggregateOver(aggregates[j], $"m{j}");
+                var source = identity.TryGetValue(j, out var keys)
+                    ? $"(SELECT DISTINCT {groupPrefix}{string.Join(", ", keys)}, m{j} FROM base)"   // svaki red mere jednom
+                    : "base";                                                                     // nema fan-out-a: kao original
+                sql.Append($",\na{j} AS (SELECT {groupPrefix}{call} AS v FROM {source}{groupBy})");
+            }
+
+            // ---- spoj: jedna vrsta po grupi
+            var items = new List<string>();
+            foreach (var item in context.Parts.Project.Items)
+            {
+                string text;
+                if (item is AggregateOutput a)
+                    text = $"a{IndexOf(aggregates, a.Aggregate)}.v";
+                else if (item is ExprOutput { Expr: ColumnRef column } && context.GroupIndexOf(column) is var index and >= 0)
+                    text = $"groups.{g[index]}";
+                else
+                    return RewriteResult.NotApplicable(Name, "SELECT stavka nije ni ključ grupe ni agregat");
+
+                items.Add(item.Alias is null ? text : $"{text} AS {SqlWriter.Name(item.Alias)}");
+            }
+
+            if (g.Count == 0)
+            {
+                // Bez GROUP BY svaki a_j ima tačno jedan red, pa je njihov CROSS JOIN tačno jedan red.
+                sql.Append($"\nSELECT {string.Join(", ", items)}\nFROM ");
+                sql.Append(string.Join(" CROSS JOIN ", Enumerable.Range(0, aggregates.Count).Select(j => $"a{j}")));
+            }
+            else
+            {
+                sql.Append($",\ngroups AS (SELECT DISTINCT {groupList} FROM base)");
+                sql.Append($"\nSELECT {string.Join(", ", items)}\nFROM groups");
+                for (var j = 0; j < aggregates.Count; j++)
+                {
+                    // IS umesto =: ključ grupe može biti NULL, a NULL = NULL nije tačno.
+                    var on = string.Join(" AND ", g.Select(x => $"a{j}.{x} IS groups.{x}"));
+                    sql.Append($"\nJOIN a{j} ON {on}");
+                }
+            }
+
+            var fixedOnes = identity.Keys.Select(j => SqlWriter.Aggregate(aggregates[j]));
+            return new RewriteResult(Name, new RewriteCandidate(Name, sql.ToString(),
+                $"svaki red mere broji se jednom po ključu: {string.Join(", ", fixedOnes)}"), null);
+        }
+
+        private static int IndexOf(IReadOnlyList<AggregateExpr> list, AggregateExpr item)
+        {
+            for (var i = 0; i < list.Count; i++)
+                if (ReferenceEquals(list[i], item)) return i;
+            return -1;
+        }
+    }
+}

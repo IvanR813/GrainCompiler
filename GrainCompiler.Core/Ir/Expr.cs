@@ -17,6 +17,10 @@ namespace GrainCompiler.Core.Ir
     public sealed class Literal : Expr
     {
         public required object Value { get; init; }
+
+        /// Tekst literala tačno kako je napisan u upitu ("42", "'Ana'"). SqlWriter ga piše nazad
+        /// bez ikakve konverzije, pa se ne gubi tačnost velikih celih brojeva (P11).
+        public string? Sql { get; init; }
     }
 
     public sealed class Comparison : Expr
@@ -31,9 +35,13 @@ namespace GrainCompiler.Core.Ir
         public required IReadOnlyList<Expr> Items { get; init; }
     }
 
+    /// Uslov koji analiza ne razume (LIKE, >, OR...). Filter samo uklanja redove, pa ne smeta dokazu.
     public sealed class OpaquePredicate : Expr
     {
         public required string Sql { get; init; }
+
+        /// Kolone koje se pominju u uslovu. Pre-agregacija po njima zna kojoj tabeli uslov pripada.
+        public IReadOnlyList<ColumnRef> Columns { get; init; } = [];
     }
 
     public sealed class InList : Expr

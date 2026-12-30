@@ -1,65 +1,44 @@
-﻿using GrainCompiler.Core.Catalog;
-using GrainCompiler.Core.Frontend;
-using GrainCompiler.Core.Ir;
-using GrainCompiler.Core.Semantics;
+﻿using GrainCompiler.Core.Explain;
+using GrainCompiler.Core.Pipeline;
 using Microsoft.Data.Sqlite;
-using SqlParser;
 
-const int MaxRows = 50;
-const string Usage = """
-    Upotreba:
-      (bez argumenata)            ugradjeni primer
-      "SELECT ..." | upit.sql     upit nad ugradjenom semom
-      baza.db  upit.sql           upit nad postojecom SQLite bazom (samo citanje)
-      sema.sql upit.sql           skripta sa CREATE/INSERT se izvrsi u memoriji, pa upit nad njom
-    """;
-const string DemoSchema = """
-    CREATE TABLE customer (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
-    CREATE TABLE orders   (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customer(id), amount INTEGER NOT NULL);
-    CREATE TABLE payments (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customer(id), amount INTEGER NOT NULL);
-    INSERT INTO customer VALUES (1, 'Ana');
-    INSERT INTO orders   VALUES (1, 1, 100), (2, 1, 200);
-    INSERT INTO payments VALUES (7, 1, 10), (8, 1, 20), (9, 1, 30);
-    """;
-const string DemoQuery = """
-    SELECT c.id, SUM(o.amount), SUM(p.amount)
-    FROM customer c
-    JOIN orders o ON o.customer_id = c.id
-    JOIN payments p ON p.customer_id = c.id
-    GROUP BY c.id
-    """;
+// Upotreba:
+//   grain <baza.db> <upit.sql>      [--mode explain|repair|reject] [--dbs 200] [--seed 1]
+//   grain <baza.db> -e "SELECT ..." [opcije]
+//   grain                           demo na ugrađenoj bazi
+//
+// Izlazni kod: 0 u redu, 1 problem, 2 odbijeno (reject), 3 nepodržano, 4 neispravan upit.
+// U repair režimu na standardni izlaz ide SAMO ispravljen SQL (da može da se preusmeri u fajl),
+// a izveštaj ide na standardni izlaz za greške.
 
-if (args.Length > 2)
+var options = Options.Parse(args);
+if (options is null)
 {
-    Console.Error.WriteLine(Usage);
-    return 2;
+    Console.Error.WriteLine("Upotreba: grain <baza.db> (<upit.sql> | -e \"SQL\") [--mode explain|repair|reject] [--dbs N] [--seed N]");
+    return 4;
 }
 
-try
+using var db = options.DatabasePath is null ? Demo.Open() : OpenReadOnly(options.DatabasePath);
+var pipeline = new GrainCompilerPipeline(new PipelineOptions { Databases = options.Databases, Seed = options.Seed });
+var result = pipeline.Compile(db, options.Sql);
+var report = ExplainFormatter.Format(result);
+
+if (options.Mode == CompileMode.Repair && result.Chosen is not null)
 {
-    using var connection = args.Length == 2 ? OpenSource(args[0]) : OpenScript(DemoSchema);
-    Run(connection, args.Length == 0 ? DemoQuery : ReadSql(args[^1]));
-    return 0;
+    Console.Error.WriteLine(report);
+    Console.WriteLine(result.Chosen.Candidate.Sql);
 }
-catch (Exception e) when (e is NotSupportedException or InvalidOperationException
-                              or ParserException or SqliteException or IOException)
+else
 {
-    Console.Error.WriteLine($"\nGRESKA: {e.Message}");
-    return 1;
+    Console.WriteLine(report);
 }
 
-// Sve sto se zavrsava na .sql je putanja, ostalo je sam tekst upita.
-static string ReadSql(string arg) =>
-    arg.EndsWith(".sql", StringComparison.OrdinalIgnoreCase) ? File.ReadAllText(arg) : arg;
+return result.ExitCode(options.Mode);
 
-static SqliteConnection OpenSource(string path)
+static SqliteConnection OpenReadOnly(string path)
 {
-    // Bez ove provere bi SQLite za pogresnu putanju mogao da napravi novu, praznu bazu.
     if (!File.Exists(path))
-        throw new FileNotFoundException($"Ne postoji fajl '{Path.GetFullPath(path)}'.");
-    if (path.EndsWith(".sql", StringComparison.OrdinalIgnoreCase))
-        return OpenScript(File.ReadAllText(path));
-
+        throw new FileNotFoundException($"Baza ne postoji: {path}");
     var connection = new SqliteConnection(new SqliteConnectionStringBuilder
     {
         DataSource = path,
@@ -69,95 +48,65 @@ static SqliteConnection OpenSource(string path)
     return connection;
 }
 
-static SqliteConnection OpenScript(string script)
+sealed record Options(string? DatabasePath, string Sql, CompileMode Mode, int Databases, int Seed)
 {
-    var connection = new SqliteConnection("Data Source=:memory:");
-    connection.Open();
-    using var setup = connection.CreateCommand();
-    setup.CommandText = script;
-    setup.ExecuteNonQuery();
-    return connection;
-}
-
-static void Run(SqliteConnection connection, string sql)
-{
-    Console.WriteLine("=== 1. SEMA ===");
-    var catalog = SchemaCatalog.FromSqlite(connection);
-    foreach (var table in catalog.Tables.Values)
-        Console.WriteLine($"{table.Name}({string.Join(", ", table.Columns.Select(c => c.Name))})  kljucevi: " +
-            string.Join("; ", table.Keys.Select(k => "{" + string.Join(", ", k.Columns) + "}")));
-
-    Console.WriteLine("\n=== 2. PARSER ===");
-    var ast = new SqlFrontend().Parse(sql);
-    Console.WriteLine($"{ast.GetType().Name}: {ast.ToSql()}");
-    QueryValidator.EnsureValid(connection, sql);
-
-    Console.WriteLine("\n=== 3. PLAN ===");
-    var plan = new RelNodeBuilder().Build(ast);
-    PrintPlan(plan, 0);
-
-    Console.WriteLine("\n=== 4. PRESUDA ===");
-    foreach (var verdict in new HazardDetector().Detect(plan, catalog))
+    public static Options? Parse(string[] args)
     {
-        Console.WriteLine($"{verdict.Aggregate.Kind}({Show(verdict.Aggregate.Argument)}): {verdict.Kind}");
-        foreach (var step in verdict.Steps)
-            Console.WriteLine($"   {step.Alias} je odredjen preko kljuca {{{string.Join(", ", step.Key.Columns)}}}");
-        Console.WriteLine($"   {verdict.Explanation}");
-    }
+        if (args.Length == 0)
+            return new Options(null, Demo.Query, CompileMode.Repair, 200, 1);
 
-    Console.WriteLine("\n=== 5. STA VRACA BAZA ===");
-    using var query = connection.CreateCommand();
-    query.CommandText = sql;
-    using var reader = query.ExecuteReader();
-    var count = 0;
-    while (reader.Read())
-    {
-        if (count++ == MaxRows)
+        string? path = null, sql = null;
+        var mode = CompileMode.Explain;
+        int databases = 200, seed = 1;
+
+        for (var i = 0; i < args.Length; i++)
         {
-            Console.WriteLine($"... (prikazano prvih {MaxRows} redova)");
-            break;
+            switch (args[i])
+            {
+                case "-e" when i + 1 < args.Length: sql = args[++i]; break;
+                case "--mode" when i + 1 < args.Length:
+                    mode = args[++i] switch
+                    {
+                        "repair" => CompileMode.Repair,
+                        "reject" => CompileMode.Reject,
+                        _ => CompileMode.Explain
+                    };
+                    break;
+                case "--dbs" when i + 1 < args.Length: databases = int.Parse(args[++i]); break;
+                case "--seed" when i + 1 < args.Length: seed = int.Parse(args[++i]); break;
+                default:
+                    if (path is null) path = args[i];
+                    else if (sql is null) sql = File.ReadAllText(args[i]);
+                    else return null;
+                    break;
+            }
         }
-        Console.WriteLine(string.Join(" | ", Enumerable.Range(0, reader.FieldCount)
-            .Select(i => reader.IsDBNull(i) ? "NULL" : reader.GetValue(i))));
+
+        return path is null || sql is null ? null : new Options(path, sql, mode, databases, seed);
     }
 }
 
-static void PrintPlan(RelNode node, int depth)
+static class Demo
 {
-    var pad = new string(' ', depth * 3);
-    switch (node)
+    public const string Query = """
+        SELECT c.name, SUM(o.amount) AS orders_total, SUM(p.amount) AS payments_total
+        FROM customer c
+        JOIN orders o ON o.customer_id = c.id
+        JOIN payments p ON p.customer_id = c.id
+        GROUP BY c.name
+        """;
+
+    public static SqliteConnection Open()
     {
-        case ProjectNode p:
-            Console.WriteLine($"{pad}Project [{string.Join(", ", p.Columns.Select(Show))}]");
-            PrintPlan(p.Input, depth + 1);
-            break;
-        case AggregateNode a:
-            Console.WriteLine($"{pad}Aggregate grupa=[{string.Join(", ", a.GroupKeys.Select(Show))}] " +
-                              $"agregati=[{string.Join(", ", a.Aggregates.Select(x => $"{x.Kind}({Show(x.Argument)})"))}]");
-            PrintPlan(a.Input, depth + 1);
-            break;
-        case FilterNode f:
-            Console.WriteLine($"{pad}Filter {Show(f.Predicate)}");
-            PrintPlan(f.Input, depth + 1);
-            break;
-        case JoinNode j:
-            Console.WriteLine($"{pad}Join {Show(j.On)}");
-            PrintPlan(j.Left, depth + 1);
-            PrintPlan(j.Right, depth + 1);
-            break;
-        case ScanNode s:
-            Console.WriteLine($"{pad}Scan {s.TableName} {s.Alias}");
-            break;
+        var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE customer (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+            CREATE TABLE orders   (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customer(id), amount INTEGER NOT NULL);
+            CREATE TABLE payments (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customer(id), amount INTEGER NOT NULL);
+            """;
+        cmd.ExecuteNonQuery();
+        return connection;
     }
 }
-
-static string Show(Expr? expr) => expr switch
-{
-    null => "*",
-    ColumnRef c => c.Table is null ? c.Column : $"{c.Table}.{c.Column}",
-    Literal l => l.Value.ToString() ?? "",
-    Comparison c => $"{Show(c.Left)} {c.Op} {Show(c.Right)}",
-    Conjunction c => string.Join(" AND ", c.Items.Select(Show)),
-    OpaquePredicate o => $"<{o.Sql}>",
-    _ => expr.GetType().Name
-};

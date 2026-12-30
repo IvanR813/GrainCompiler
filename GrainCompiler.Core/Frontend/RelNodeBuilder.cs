@@ -76,17 +76,25 @@ namespace GrainCompiler.Core.Frontend
             // Agregate skupljamo iz OBE vrste SELECT stavki (sa i bez AS), a AggregateNode
             // pravimo kad god postoji GROUP BY ILI bar jedan agregat (SELECT SUM(x) FROM ...
             // je agregat sa praznom listom ključeva = jedan red).
-            var selectExpressions = UnwrapProjection(sqlSelect.Projection);
-            var aggregates = selectExpressions
-                .OfType<Expression.Function>()
-                .Select(BuildAggregate)
-                .ToList();
+            var selectItems = UnwrapProjection(sqlSelect.Projection);
+
+            // Agregati se prave JEDNOM; ProjectNode posle pokazuje na iste objekte.
+            var aggregates = new List<AggregateExpr>();
+            foreach (var item in selectItems)
+            {
+                if (item.Expression is Expression.Function function)
+                    aggregates.Add(BuildAggregate(function));
+            }
+
             var groupKeys = BuildGroupKeys(sqlSelect.GroupBy, out var hasGroupBy);
 
-            if (!hasGroupBy && aggregates.Count > 0 && selectExpressions.Any(e => e is not Expression.Function))
+            if (!hasGroupBy && aggregates.Count > 0 && selectItems.Any(i => i.Expression is not Expression.Function))
                 throw new NotSupportedException(
                     "Agregat bez GROUP BY ne sme se mešati sa neagregatnim stavkama u SELECT listi " +
                     "(SQLite tada vraća proizvoljan red; semantika grain-a nije definisana).");
+
+            if (hasGroupBy)
+                EnsureSelectedColumnsAreGrouped(selectItems, groupKeys);
 
             if (hasGroupBy || aggregates.Count > 0)
             {
@@ -99,7 +107,7 @@ namespace GrainCompiler.Core.Frontend
             }
 
             // 5. Projektovanje izlaznih kolona na kraju plana
-            plan = BuildProjection(plan, selectExpressions);
+            plan = BuildProjection(plan, selectItems, aggregates);
 
             return plan;
         }
@@ -135,10 +143,17 @@ namespace GrainCompiler.Core.Frontend
                     return [];
 
                 case GroupByExpression.Expressions { ColumnNames.Count: > 0 } expressions:
-                    if (expressions.ColumnNames.Any(e => e is Expression.LiteralValue))
-                        throw new NotSupportedException("GROUP BY po rednom broju (npr. GROUP BY 1) nije podržan, napiši ime kolone.");
                     hasGroupBy = true;
-                    return expressions.ColumnNames.Select(BuildExpr).ToList();
+                    var keys = new List<Expr>();
+                    foreach (var expression in expressions.ColumnNames)
+                    {
+                        // SQLite "GROUP BY 1" znači "po prvoj koloni SELECT liste", a ne "po konstanti 1".
+                        if (expression is not (Expression.Identifier or Expression.CompoundIdentifier))
+                            throw new NotSupportedException(
+                                $"GROUP BY ključ mora biti kolona, dobijeno: {expression.ToSql()}");
+                        keys.Add(BuildExpr(expression));
+                    }
+                    return keys;
 
                 case GroupByExpression.Expressions:
                     // prazna lista = nema GROUP BY (parser može ovako da predstavi odsustvo)
@@ -196,7 +211,28 @@ namespace GrainCompiler.Core.Frontend
                     var sql = expression.ToSql();
                     if (Regex.IsMatch(sql, @"\bSELECT\b", RegexOptions.IgnoreCase))
                         throw new NotSupportedException($"Podupit u WHERE/ON uslovu nije podržan: {sql}");
-                    return new OpaquePredicate { Sql = sql };
+                    return new OpaquePredicate { Sql = sql, Columns = CollectColumns(expression) };
+            }
+        }
+
+        /// Sve kolone koje se pominju u izrazu, na bilo kojoj dubini (npr. u "o.v LIKE 'a' OR c.id > 3").
+        private static List<ColumnRef> CollectColumns(Expression expression)
+        {
+            var collector = new ColumnCollector();
+            ((IElement)expression).Visit(collector);
+            return collector.Columns;
+        }
+
+        /// SqlParserCS sam obilazi stablo i za svaki izraz zove PreVisitExpression.
+        private sealed class ColumnCollector : Visitor
+        {
+            public List<ColumnRef> Columns { get; } = [];
+
+            public override ControlFlow PreVisitExpression(Expression expression)
+            {
+                if (expression is Expression.Identifier or Expression.CompoundIdentifier)
+                    Columns.Add((ColumnRef)BuildExpr(expression));
+                return ControlFlow.Continue;
             }
         }
 
@@ -222,8 +258,13 @@ namespace GrainCompiler.Core.Frontend
                 // zarezom čita kao 314 (tačka = separator hiljada). NumberStyles.Float namerno
                 // isključuje separator hiljada.
                 Expression.LiteralValue { Value: SqlParser.Ast.Value.Number number } =>
-                    new Literal { Value = double.Parse(number.Value, NumberStyles.Float, CultureInfo.InvariantCulture) },
-                Expression.LiteralValue { Value: Value.SingleQuotedString text } => new Literal { Value = text.Value },
+                    new Literal
+                    {
+                        Value = double.Parse(number.Value, NumberStyles.Float, CultureInfo.InvariantCulture),
+                        Sql = number.Value
+                    },
+                Expression.LiteralValue { Value: Value.SingleQuotedString text } =>
+                    new Literal { Value = text.Value, Sql = "'" + text.Value.Replace("'", "''") + "'" },
                 Expression.BinaryOp binaryOp => new Comparison
                 {
                     Left = BuildExpr(binaryOp.Left),
@@ -246,31 +287,76 @@ namespace GrainCompiler.Core.Frontend
         private static AggregateExpr BuildAggregate(Expression.Function function)
         {
             var name = function.Name.ToString().ToUpperInvariant();
-            if (name != "SUM")
-                throw new NotSupportedException($"Podržan je samo SUM za sada, dobijeno: {name}");
 
-            // ⚠ Imena Over/Filter proveri IntelliSense-om. SUM(x) OVER (...) je window funkcija
-            // (ne skuplja redove), a FILTER (WHERE ...) menja šta se sabira — ni jedno ne sme tiho da prođe.
+            // SUM(x) OVER (...) je window funkcija (ne skuplja redove), a FILTER (WHERE ...) menja
+            // šta se sabira — ni jedno ne sme tiho da prođe.
             if (IsPresent(function.Over))
                 throw new NotSupportedException("Window funkcije (OVER) nisu podržane.");
             if (IsPresent(function.Filter))
                 throw new NotSupportedException("FILTER (WHERE ...) uz agregat nije podržan.");
 
-            if (function.Args is not FunctionArguments.List { ArgumentList: var argList })
-                throw new NotSupportedException($"Nepodržan oblik argumenata funkcije: {function.Args.GetType().Name}");
+            if (function.Args is not FunctionArguments.List { ArgumentList: var argList } || argList.Args is null)
+                throw new NotSupportedException($"Funkcija {name} nije podržan agregat.");
 
-            if (argList.DuplicateTreatment is not null)
-                throw new NotSupportedException("DISTINCT unutar agregata nije podržan za sada.");
+            var distinct = argList.DuplicateTreatment == DuplicateTreatment.Distinct;
 
-            if (argList.Args is not [FunctionArg.Unnamed { FunctionArgExpression: FunctionArgExpression.FunctionExpression exprArg }])
-                throw new NotSupportedException("SUM očekuje tačno jedan prost izraz kao argument.");
-
-            return new AggregateExpr
+            // COUNT(*): argument je "džoker", ne izraz.
+            if (argList.Args is [FunctionArg.Unnamed { FunctionArgExpression: FunctionArgExpression.Wildcard }])
             {
-                Kind = AggregateKind.Sum,
-                Argument = BuildExpr(exprArg.Expression),
-                Distinct = false
-            };
+                if (name != "COUNT" || distinct)
+                    throw new NotSupportedException($"{name}(*) nije podržan; podržan je samo COUNT(*).");
+                return new AggregateExpr { Kind = AggregateKind.CountStar };
+            }
+
+            if (argList.Args is not [FunctionArg.Unnamed { FunctionArgExpression: FunctionArgExpression.FunctionExpression argument }])
+                throw new NotSupportedException($"{name} očekuje tačno jedan argument.");
+
+            // V1: argument je kolona. Izrazi (SUM(a * b)) su u stretch delu, jer meru čine dve tabele.
+            if (argument.Expression is not (Expression.Identifier or Expression.CompoundIdentifier))
+                throw new NotSupportedException(
+                    $"Argument agregata mora biti kolona, dobijeno: {argument.Expression.ToSql()}");
+
+            AggregateKind kind;
+            switch (name)
+            {
+                case "SUM": kind = AggregateKind.Sum; break;
+                case "COUNT": kind = distinct ? AggregateKind.CountDistinct : AggregateKind.CountExpr; break;
+                case "AVG": kind = distinct ? AggregateKind.AvgDistinct : AggregateKind.Avg; break;
+                case "MIN": kind = AggregateKind.Min; break;
+                case "MAX": kind = AggregateKind.Max; break;
+                default: throw new NotSupportedException($"Funkcija {name} nije podržan agregat.");
+            }
+
+            return new AggregateExpr { Kind = kind, Argument = BuildExpr(argument.Expression), Distinct = distinct };
+        }
+
+        /// U SQLite-u je "SELECT o.id, SUM(...) GROUP BY c.id" dozvoljeno, ali o.id je tada vrednost
+        /// iz proizvoljnog reda grupe. Takav rezultat nema sa čim da se uporedi, pa ga odbijamo.
+        private static void EnsureSelectedColumnsAreGrouped(
+            List<(Expression Expression, string? Alias)> selectItems, List<Expr> groupKeys)
+        {
+            foreach (var item in selectItems)
+            {
+                if (item.Expression is Expression.Function) continue;
+
+                if (BuildExpr(item.Expression) is not ColumnRef column)
+                    throw new NotSupportedException(
+                        $"Uz GROUP BY, SELECT lista sme da sadrži samo kolone iz GROUP BY i agregate: {item.Expression.ToSql()}");
+
+                var grouped = groupKeys.OfType<ColumnRef>().Any(key => SameColumn(key, column));
+                if (!grouped)
+                    throw new NotSupportedException(
+                        $"Kolona {item.Expression.ToSql()} je u SELECT listi, a nije u GROUP BY " +
+                        "(SQLite bi uzeo vrednost iz proizvoljnog reda grupe).");
+            }
+        }
+
+        // Isto ime kolone, i ista tabela ako su obe napisane sa prefiksom.
+        private static bool SameColumn(ColumnRef a, ColumnRef b)
+        {
+            if (!string.Equals(a.Column, b.Column, StringComparison.OrdinalIgnoreCase)) return false;
+            if (a.Table is null || b.Table is null) return true;
+            return string.Equals(a.Table, b.Table, StringComparison.OrdinalIgnoreCase);
         }
     }
 }

@@ -91,39 +91,47 @@ namespace GrainCompiler.Core.Semantics
         private bool ComparesExactly(ColumnRef a, ColumnRef b)
         {
             var (x, y) = (ColumnOf(a), ColumnOf(b));
-            return x.HasBinaryCollation && y.HasBinaryCollation && x.ComparisonGroup == y.ComparisonGroup && x.ComparisonGroup != ComparisonGroup.Unknown;
+            return x.HasBinaryCollation && y.HasBinaryCollation && x.ComparisonGroup == y.ComparisonGroup;
         }
 
         public ColumnInfo ColumnOf(ColumnRef c) => Tables[c.Table!].FindColumn(c.Column)!;
     }
 
-    /// Jedan korak dokaza: "Alias je određen jer su poznate sve kolone ključa Key".
-    public sealed record DerivationStep(string Alias, KeyInfo Key);
+    /// <summary>Jedan korak dokaza: tabela Alias je određena jer su poznate sve kolone ključa Key.</summary>
+    /// <param name="Because">Za svaku kolonu ključa: zašto je poznata (npr. "p.id: konstanta u uslovu").</param>
+    public sealed record DerivationStep(string Alias, KeyInfo Key, IReadOnlyList<string> Because);
 
+    /// <summary>
     /// Pitanje: ako fiksiram JEDAN red mere i JEDNU grupu, koje tabele imaju najviše jedan mogući red?
-    /// (groupKeys moraju proći kroz QueryFacts.Resolve.)
     /// Tabela koja ne ispadne određena može da ponovi red mere => fan-out.
+    /// (groupKeys moraju proći kroz QueryFacts.Resolve.)
+    /// </summary>
     public sealed class RowDetermination
     {
         private readonly QueryFacts _facts;
-        private readonly HashSet<(string, string)> _known = [];
+
+        // Poznata kolona → zašto je poznata. Ključ je (alias, kolona) malim slovima.
+        private readonly Dictionary<(string, string), string> _known = [];
         private readonly HashSet<(string, string)> _notNull = [];
         private readonly HashSet<string> _determined = new(StringComparer.OrdinalIgnoreCase);
 
+        public string MeasureAlias { get; }
+        public QueryFacts Facts => _facts;
         public List<DerivationStep> Steps { get; } = [];
         public IEnumerable<string> Undetermined => _facts.Tables.Keys.Where(a => !_determined.Contains(a));
 
         public RowDetermination(QueryFacts facts, string measureAlias, IEnumerable<ColumnRef> groupKeys)
         {
             _facts = facts;
+            MeasureAlias = measureAlias;
 
             // Kolona iz jednakosti ne može biti NULL u redu koji je preživeo JOIN/WHERE.
             foreach (var c in facts.NotNull) _notNull.Add(Id(c));
-            foreach (var c in facts.Constants) _known.Add(Id(c));
+            foreach (var c in facts.Constants) Learn(Id(c), "konstanta u uslovu");
             foreach (var g in groupKeys)
-                if (facts.ColumnOf(g).HasBinaryCollation) _known.Add(Id(g));
+                if (facts.ColumnOf(g).HasBinaryCollation) Learn(Id(g), "ključ grupe");
 
-            MarkDetermined(measureAlias);
+            MarkDetermined(measureAlias, "red mere");
 
             bool changed;
             do
@@ -131,8 +139,8 @@ namespace GrainCompiler.Core.Semantics
                 changed = false;
                 foreach (var (l, r) in facts.Equalities)
                 {
-                    if (_known.Contains(Id(l))) changed |= _known.Add(Id(r));
-                    if (_known.Contains(Id(r))) changed |= _known.Add(Id(l));
+                    if (_known.ContainsKey(Id(l))) changed |= Learn(Id(r), $"{Show(l)} = {Show(r)}");
+                    if (_known.ContainsKey(Id(r))) changed |= Learn(Id(l), $"{Show(l)} = {Show(r)}");
                 }
 
                 foreach (var (alias, table) in facts.Tables)
@@ -140,23 +148,38 @@ namespace GrainCompiler.Core.Semantics
                     if (_determined.Contains(alias)) continue;
                     var key = table.Keys.FirstOrDefault(k => k.Columns.All(c => IsFixed(alias, table, c)));
                     if (key is null) continue;
-                    Steps.Add(new DerivationStep(alias, key));
-                    MarkDetermined(alias);
+
+                    var because = key.Columns.Select(c => $"{alias}.{c}: {_known[Id(alias, c)]}").ToList();
+                    Steps.Add(new DerivationStep(alias, key, because));
+                    MarkDetermined(alias, $"{alias} je određena");
                     changed = true;
                 }
             } while (changed);
         }
 
+        /// Poznate kolone jedne tabele (za objašnjenje zašto tabela NIJE određena).
+        public IReadOnlyList<string> KnownColumns(string alias) =>
+            _facts.Tables[alias].Columns
+                .Where(c => _known.ContainsKey(Id(alias, c.Name)))
+                .Select(c => c.Name)
+                .ToList();
+
         // UNIQUE dozvoljava više NULL-ova, pa nullable kolona važi samo ako je NULL već isključen.
         private bool IsFixed(string alias, TableInfo table, string column) =>
-            _known.Contains(Id(alias, column)) &&
+            _known.ContainsKey(Id(alias, column)) &&
             (_notNull.Contains(Id(alias, column)) || !table.FindColumn(column)!.IsNullable);
 
-        private void MarkDetermined(string alias)
+        private void MarkDetermined(string alias, string reason)
         {
             _determined.Add(alias);
-            foreach (var c in _facts.Tables[alias].Columns) _known.Add(Id(alias, c.Name));
+            foreach (var c in _facts.Tables[alias].Columns) Learn(Id(alias, c.Name), reason);
         }
+
+        /// Upisuje kolonu kao poznatu; vraća true samo ako ranije nije bila poznata.
+        /// Zadržava se PRVI razlog, jer je to onaj kojim je kolona zaista postala poznata.
+        private bool Learn((string, string) id, string reason) => _known.TryAdd(id, reason);
+
+        private static string Show(ColumnRef c) => $"{c.Table}.{c.Column}";
 
         private static (string, string) Id(ColumnRef c) => Id(c.Table!, c.Column);   // sve kolone su već razrešene
 
