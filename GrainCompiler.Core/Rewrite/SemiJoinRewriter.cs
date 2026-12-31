@@ -29,9 +29,7 @@ namespace GrainCompiler.Core.Rewrite
             if (context.Verdicts.FirstOrDefault(v => v.Kind == VerdictKind.Unknown) is { } unknown)
                 return No($"{SqlWriter.Aggregate(unknown.Aggregate)}: mera nije poznata");
 
-            var facts = context.Facts;
             var joins = Conjuncts.Flatten(context.Parts.Joins);
-            var where = context.Parts.Filter is null ? [] : Conjuncts.Split(context.Parts.Filter.Predicate);
 
             // Tabele koje se koriste: mere, ključevi grupe, i sve LEFT JOIN tabele (njih ne diramo).
             var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -48,6 +46,22 @@ namespace GrainCompiler.Core.Rewrite
                 return No("svaka tabela daje meru, ključ grupe ili je u LEFT JOIN-u");
             if (removable.Count == joins.Count)
                 return No("ne može se izbaciti svaka tabela");
+
+            // Prvo se probaju samo tabele koje umnožavaju redove: ostale ne smetaju, a često baš one povezuju spoj.
+            var multiplying = context.Verdicts.SelectMany(v => v.MultipliedBy).Where(removable.Contains)
+                                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (multiplying.Count > 0 && multiplying.Count < removable.Count && TryRemove(context, multiplying) is { Candidate: not null } smaller)
+                return smaller;
+            return TryRemove(context, removable);
+
+            RewriteResult No(string reason) => RewriteResult.NotApplicable(Name, reason);
+        }
+
+        private RewriteResult TryRemove(RewriteContext context, HashSet<string> removable)
+        {
+            var facts = context.Facts;
+            var joins = Conjuncts.Flatten(context.Parts.Joins);
+            var where = context.Parts.Filter is null ? [] : Conjuncts.Split(context.Parts.Filter.Predicate);
 
             // Uslovi koji pominju izbačene tabele idu u EXISTS; ostali ostaju gde su bili.
             var moved = new List<Expr>();
@@ -87,6 +101,13 @@ namespace GrainCompiler.Core.Rewrite
                 else keptWhere.Add(conjunct);
             }
 
+            // Ako je izbačena tabela bila jedina veza između preostalih, ostao bi Dekartov proizvod: tačan, ali prespor.
+            var connected = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { keptJoins[0].Table.Alias ?? keptJoins[0].Table.TableName };
+            var links = keptJoins.SelectMany(j => j.On).Concat(keptWhere).Select(c => Conjuncts.TablesOf(c, facts)!).ToList();
+            while (links.FirstOrDefault(l => l.Overlaps(connected) && !l.IsSubsetOf(connected)) is { } link) connected.UnionWith(link);
+            if (connected.Count < keptJoins.Count)
+                return No($"bez tabela {string.Join(", ", removable)} ostale tabele nisu povezane, pa bi nastao Dekartov proizvod");
+
             // Jedan EXISTS za sve izbačene tabele (one mogu biti spojene i međusobno).
             var removedScans = joins.Where(j => removable.Contains(j.Table.Alias ?? j.Table.TableName))
                                     .Select(j => SqlWriter.Table(j.Table));
@@ -102,14 +123,18 @@ namespace GrainCompiler.Core.Rewrite
             {
                 plan = new JoinNode
                 {
-                    Left = plan, Right = table, Kind = kind,
+                    Left = plan,
+                    Right = table,
+                    Kind = kind,
                     On = Conjuncts.Join(on) ?? new OpaquePredicate { Sql = "1 = 1" }
                 };
             }
             plan = new FilterNode { Input = plan, Predicate = Conjuncts.Join(keptWhere)! };
             var aggregate = new AggregateNode
             {
-                Input = plan, GroupKeys = context.Aggregate.GroupKeys, Aggregates = context.Aggregate.Aggregates
+                Input = plan,
+                GroupKeys = context.Aggregate.GroupKeys,
+                Aggregates = context.Aggregate.Aggregates
             };
             var reduced = new ProjectNode { Input = aggregate, Items = context.Parts.Project.Items };
 

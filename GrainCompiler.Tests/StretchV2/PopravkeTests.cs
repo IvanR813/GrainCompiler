@@ -55,6 +55,50 @@ public class PopravkeTests
         if (expectedNotes == 1) Assert.Equal(1, notes[0].Lost);
     }
 
+    private const string StudentSchema = """
+        CREATE TABLE student (id TEXT NOT NULL PRIMARY KEY, ime TEXT NOT NULL);
+        CREATE TABLE udruzenje (id INTEGER PRIMARY KEY, naziv TEXT NOT NULL);
+        CREATE TABLE izlet (id INTEGER PRIMARY KEY, cena INTEGER NOT NULL);
+        CREATE TABLE student_izlet (student_id TEXT REFERENCES student(id), izlet_id INTEGER REFERENCES izlet(id), PRIMARY KEY (student_id, izlet_id));
+        CREATE TABLE clanstvo (student_id TEXT REFERENCES student(id), udruzenje_id INTEGER REFERENCES udruzenje(id), PRIMARY KEY (student_id, udruzenje_id));
+        """;
+
+    private static CompileResult CompileStudents(string sql)
+    {
+        using var db = new SqliteConnection("Data Source=:memory:");
+        db.Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = StudentSchema;
+        cmd.ExecuteNonQuery();
+        return new GrainCompilerPipeline(new PipelineOptions { Databases = 60 }).Compile(db, sql);
+    }
+
+    // "clanstvo" je po abecedi pre "student" i "udruzenje", na koje pokazuje. Drugi upit uopšte ne spaja tabelu student.
+    [Theory]
+    [InlineData("SELECT s.ime, u.naziv, SUM(i.cena) FROM student s JOIN student_izlet si ON si.student_id = s.id JOIN izlet i ON i.id = si.izlet_id JOIN clanstvo c ON c.student_id = s.id JOIN udruzenje u ON u.id = c.udruzenje_id GROUP BY s.ime, u.naziv")]
+    [InlineData("SELECT SUM(i.cena) FROM izlet i JOIN student_izlet si ON si.izlet_id = i.id JOIN clanstvo c ON c.student_id = si.student_id")]
+    public void Counterexample_CanBePastedIntoADatabaseWithForeignKeysOn(string sql)
+    {
+        var data = CompileStudents(sql).OriginalCheck!.Counterexample!.Data;
+
+        using var db = new SqliteConnection("Data Source=:memory:;Foreign Keys=True");
+        db.Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = StudentSchema + data;
+        cmd.ExecuteNonQuery();
+    }
+
+    [Fact]
+    public void Exists_KeepsTheTableThatConnectsTheRest()
+    {
+        var chosen = CompileStudents(
+            "SELECT s.ime, SUM(i.cena) FROM student s JOIN student_izlet si ON si.student_id = s.id JOIN izlet i ON i.id = si.izlet_id " +
+            "JOIN clanstvo c ON c.student_id = s.id JOIN udruzenje u ON u.id = c.udruzenje_id GROUP BY s.id").Chosen!.Candidate;
+
+        Assert.Contains("JOIN student_izlet AS si ON si.student_id = s.id", chosen.Sql);
+        Assert.DoesNotContain("1 = 1", chosen.Sql);
+    }
+
     [Theory]
     [InlineData("SELECT o.id AS broj, SUM(c.id) FROM customer c JOIN orders o ON o.customer_id = c.id GROUP BY broj")]
     [InlineData("SELECT o.id, SUM(c.id) FROM customer c JOIN orders o ON o.customer_id = c.id GROUP BY 1")]

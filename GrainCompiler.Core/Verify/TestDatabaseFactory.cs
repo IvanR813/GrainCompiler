@@ -102,11 +102,11 @@ namespace GrainCompiler.Core.Verify
             return column.ComparisonGroup == ComparisonGroup.Text ? ((char)('a' + n - 1)).ToString() : n;
         }
 
-        /// Sadržaj baze kao INSERT iskazi - tako se kontraprimer prikazuje korisniku.
+        /// Sadržaj baze kao INSERT iskazi koje korisnik može da nalepi u svoju praznu bazu sa istom šemom.
         public string Dump(SqliteConnection db)
         {
             var text = new StringBuilder();
-            foreach (var table in _catalog.Tables.Values)
+            foreach (var table in ParentsFirst())
             {
                 var rows = ResultSet.Run(db, $"SELECT * FROM {Quote(table.Name)}").Rows;
                 if (rows.Count == 0) continue;
@@ -114,7 +114,38 @@ namespace GrainCompiler.Core.Verify
                 var values = rows.Select(row => "(" + string.Join(", ", row.Select(SqlLiteral)) + ")");
                 text.AppendLine($"INSERT INTO {Quote(table.Name)} VALUES {string.Join(", ", values)};");
             }
-            return text.ToString().TrimEnd();
+            var inserts = text.ToString().TrimEnd();
+
+            // Test baze ne proveravaju strane ključeve, pa red može da pokazuje na nepostojeći (vidi opis klase).
+            // Umesto da se to nagađa, naredbe se izvrše u praznoj bazi u kojoj je provera uključena.
+            using var strict = CreateEmpty();
+            Execute(strict, "PRAGMA foreign_keys = ON");
+            try
+            {
+                Execute(strict, inserts);
+                return inserts;
+            }
+            catch (SqliteException)
+            {
+                return "PRAGMA foreign_keys = OFF;  -- neki red pokazuje na red koji ne postoji\n" + inserts;
+            }
+        }
+
+        /// Tabele tako da ona na koju strani ključ pokazuje dođe pre one koja pokazuje. Katalog ih drži po abecedi.
+        private List<TableInfo> ParentsFirst()
+        {
+            var ordered = new List<TableInfo>();
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var table in _catalog.Tables.Values) Visit(table);
+            return ordered;
+
+            void Visit(TableInfo table)
+            {
+                if (!visited.Add(table.Name)) return;   // već obrađena, ili strani ključevi idu u krug
+                foreach (var key in table.ForeignKeys)
+                    if (_catalog.Tables.TryGetValue(key.ToTable, out var parent)) Visit(parent);
+                ordered.Add(table);
+            }
         }
 
         private static string SqlLiteral(object? value) => value switch
