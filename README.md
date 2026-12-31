@@ -17,6 +17,8 @@ Ana ima dve porudžbine (100 i 200) i tri uplate. Upit je ispravan SQL, ali vra�
 Potreban je .NET 10 SDK.
 
 ```bash
+git clone https://github.com/IvanR813/GrainCompiler
+cd GrainCompiler
 dotnet run --project GrainCompiler.Web                          # web demo, http://localhost:5080
 dotnet run --project GrainCompiler.Cli                          # ugrađeni primer
 dotnet run --project GrainCompiler.Cli -- sema.sql upit.sql     # sopstvena šema i upit
