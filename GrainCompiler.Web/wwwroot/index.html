@@ -4,48 +4,89 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>GrainCompiler</title>
-  <meta name="description" content="Proverava da li JOIN umnožava redove koje SUM sabira.">
+  <meta name="description" content="Proverava da li JOIN umnožava redove koje agregat sabira.">
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="stil.css">
+  <link rel="stylesheet" href="stil.css?v=3">
 </head>
 <body>
   <header>
     <h1>GrainCompiler</h1>
-    <p>Proverava da li JOIN umnožava redove koje agregat sabira. Presudu donosi iz šeme, a uz problem daje i proveren ispravljen upit.</p>
+    <p>Proverava da li JOIN umnožava redove koje agregat sabira.</p>
+    <button type="button" id="otvori-podrsku" class="tekstualno">Šta je podržano</button>
   </header>
 
-  <main>
+  <main id="radna">
+    <svg id="veza" aria-hidden="true"><path></path></svg>
+
     <form id="forma">
-      <label for="primer">Primer</label>
+      <label for="primer">Baza i upit</label>
       <select id="primer"></select>
+      <p id="pitanje"></p>
+      <button type="button" id="radnja-baze" class="tekstualno"></button>
 
-      <label for="sql">Upit</label>
-      <textarea id="sql" rows="9" spellcheck="false"></textarea>
+      <div role="tablist" aria-label="Delovi" id="jezicci">
+        <button type="button" role="tab" id="jezicak-sema" aria-controls="deo-sema">1. Tabele</button>
+        <button type="button" role="tab" id="jezicak-podaci" aria-controls="deo-podaci">2. Podaci</button>
+        <button type="button" role="tab" id="jezicak-sql" aria-controls="deo-sql">3. Upit</button>
+      </div>
 
-      <label class="izbor"><input type="checkbox" id="kljucevi"> Traži ključeve i u podacima (bar 20 redova)</label>
+      <div role="tabpanel" id="deo-sema" aria-labelledby="jezicak-sema" hidden>
+        <label for="sema">Naredbe koje prave tabele (CREATE TABLE)</label>
+        <div class="uredjivac">
+          <pre id="odraz-sema" aria-hidden="true"></pre>
+          <textarea id="sema" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="oznaka" placeholder="CREATE TABLE kupac (
+  id  INTEGER PRIMARY KEY,
+  ime TEXT NOT NULL
+);"></textarea>
+        </div>
+      </div>
+      <div role="tabpanel" id="deo-podaci" aria-labelledby="jezicak-podaci" hidden>
+        <label for="podaci">Naredbe koje unose i menjaju podatke (INSERT, UPDATE, DELETE)</label>
+        <div class="uredjivac">
+          <pre id="odraz-podaci" aria-hidden="true"></pre>
+          <textarea id="podaci" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="oznaka" placeholder="INSERT INTO kupac VALUES (1, 'Ana'), (2, 'Marko');"></textarea>
+        </div>
+      </div>
+      <div role="tabpanel" id="deo-sql" aria-labelledby="jezicak-sql" hidden>
+        <label for="sql">Upit koji se proverava (SELECT)</label>
+        <div class="uredjivac">
+          <pre id="odraz-sql" aria-hidden="true"></pre>
+          <textarea id="sql" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="oznaka" placeholder="SELECT ..."></textarea>
+        </div>
+      </div>
+      <p id="oznaka"></p>
 
-      <button type="submit">Analiziraj <kbd>Ctrl + Enter</kbd></button>
+      <div class="radnje">
+        <button type="submit" id="pokreni"></button>
+        <kbd>Ctrl + Enter</kbd>
+      </div>
+      <label class="izbor" id="izbor-kljuceva"><input type="checkbox" id="kljucevi"> Traži ključeve i u podacima (samo tabele sa bar 20 redova)</label>
 
-      <details>
-        <summary>Šema i podaci</summary>
-        <label for="sema">SQLite naredbe. Možeš da ih zameniš svojim.</label>
-        <textarea id="sema" rows="18" spellcheck="false"></textarea>
-      </details>
-
-      <details>
-        <summary>Koji upiti su podržani</summary>
-        <dl>
-          <dt>Radi</dt>
-          <dd>SELECT, WITH i podupiti u FROM delu, INNER i LEFT JOIN sa uslovom ON, WHERE bez podupita, GROUP BY po kolonama, HAVING, ORDER BY, LIMIT, SUM, COUNT, AVG, MIN, MAX nad kolonom ili izrazom (i CASE), izrazi nad agregatima</dd>
-          <dt>Još ne radi</dt>
-          <dd>podupiti u WHERE delu, UNION, rekurzivni WITH, GROUP BY po izrazu, prozorske funkcije</dd>
-        </dl>
-        <p>Upit van ovog dela se odbija uz razlog. Nikad se ne proglašava bezbednim.</p>
-      </details>
+      <section aria-labelledby="naslov-tabela">
+        <h2 id="naslov-tabela">Tabele u bazi</h2>
+        <dl id="tabele"></dl>
+      </section>
     </form>
 
-    <section id="izlaz" aria-live="polite" aria-label="Rezultat analize"></section>
+    <section id="izlaz" aria-label="Rezultat analize" aria-busy="true"></section>
+    <p id="najava" class="samo-citac" aria-live="polite" aria-atomic="true"></p>
   </main>
-  <script src="app.js"></script>
+
+  <dialog id="podrska" aria-labelledby="naslov-podrske">
+    <h2 id="naslov-podrske">Šta je podržano</h2>
+    <dl>
+      <dt>Radi</dt>
+      <dd>SELECT, WITH i podupiti u FROM delu, INNER i LEFT JOIN sa uslovom ON, WHERE bez podupita, GROUP BY po kolonama, HAVING, ORDER BY, LIMIT, SUM, COUNT, AVG, MIN i MAX nad kolonom ili izrazom, izrazi nad agregatima.</dd>
+      <dt>Još ne radi</dt>
+      <dd>Podupiti u WHERE delu, UNION, rekurzivni WITH, GROUP BY po izrazu, prozorske funkcije, USING i tabele odvojene zarezom.</dd>
+      <dt>Baza</dt>
+      <dd>SQLite u memoriji. Pravi se iznova pri svakom pokretanju, od naredbi iz delova Tabele i Podaci. „Moja baza“ se čuva samo u ovom pregledaču.</dd>
+      <dt>Šta presuda znači</dt>
+      <dd>„Ispravno“ je dokaz iz ključeva u šemi i važi za svaku bazu koja ih poštuje. Popravke su proverene na nasumičnim bazama, što je testiranje, a ne dokaz.</dd>
+    </dl>
+    <form method="dialog"><button>Zatvori</button></form>
+  </dialog>
+
+  <script src="app.js?v=3"></script>
 </body>
 </html>

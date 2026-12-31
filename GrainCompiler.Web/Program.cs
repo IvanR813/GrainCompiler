@@ -10,11 +10,16 @@ if (string.IsNullOrEmpty(builder.Configuration["urls"]))
 var app = builder.Build();
 
 app.UseDefaultFiles();   // "/" vraća wwwroot/index.html
-app.UseStaticFiles();
+// Pregledač pre svake upotrebe pita da li se fajl promenio. Bez ovoga posle izmene može da spoji nov HTML sa starim CSS-om.
+app.UseStaticFiles(new StaticFileOptions
+{
+    OnPrepareResponse = o => o.Context.Response.Headers.CacheControl = "no-cache"
+});
 
-app.MapGet("/api/primeri", () => new { sema = Primeri.Sema, upiti = Primeri.Upiti });
-app.MapPost("/api/analiza", (Zahtev zahtev) => Analiza.Pokreni(zahtev.Sema ?? "", zahtev.Sql ?? "", zahtev.TraziKljuceve));
+app.MapGet("/api/primeri", () => new { sema = Primeri.Sema, podaci = Primeri.Podaci, upiti = Primeri.Upiti });
+app.MapPost("/api/analiza", (Zahtev zahtev) => Analiza.Pokreni(zahtev.Sema ?? "", zahtev.Podaci ?? "", zahtev.Sql ?? "", zahtev.TraziKljuceve));
+app.MapPost("/api/baza", (Zahtev zahtev) => Baza.Napravi(zahtev.Sema ?? "", zahtev.Podaci ?? ""));
 
 app.Run();
 
-public sealed record Zahtev(string? Sema, string? Sql, bool TraziKljuceve = false);
+public sealed record Zahtev(string? Sema, string? Podaci, string? Sql, bool TraziKljuceve = false);

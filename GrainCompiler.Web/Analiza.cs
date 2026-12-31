@@ -13,10 +13,18 @@ public sealed record Cvor(string Vrsta, string Opis, IReadOnlyList<Cvor> Deca);
 public sealed record Tabela(IReadOnlyList<string> Kolone, IReadOnlyList<IReadOnlyList<object?>> Redovi);
 public sealed record Blok(string Naziv, string? Kljuc, Cvor Plan);
 public sealed record Presuda(string Agregat, string Blok, string Vrsta, string Objasnjenje,
-                             IReadOnlyList<string> Koraci, IReadOnlyList<string> Pretpostavke);
+                             IReadOnlyList<string> Koraci, IReadOnlyList<string> Pretpostavke,
+                             string Funkcija, Trag? Trag, string? BezTraga, IReadOnlyList<Raspon> Oznake);
 public sealed record Popravka(string Strategija, string Opis, string Ishod, bool Prosla, string Sql);
 public sealed record Kontraprimer(string Podaci, string Tacno, string Upit);
-public sealed record Greska(string Faza, string Poruka);
+/// <param name="Vrsta">Po njoj stranica bira prikaz: "baza", "neispravno", "nepodrzano" ili "prekinuto".</param>
+public sealed record Greska(string Vrsta, string Faza, string Poruka)
+{
+    /// Za greške u bazi: polje ("sema" ili "podaci") i deo teksta koji nije prošao.
+    public string? Gde { get; init; }
+    public Raspon? Mesto { get; init; }
+    public string? Savet { get; init; }
+}
 public sealed record Odgovor(
     Greska? Greska,
     IReadOnlyList<Presuda>? Presude = null,
@@ -27,72 +35,59 @@ public sealed record Odgovor(
     IReadOnlyList<Popravka>? Popravke = null,
     Kontraprimer? Kontraprimer = null,
     IReadOnlyList<string>? Kljucevi = null,
-    IReadOnlyList<string>? Napomene = null);
+    IReadOnlyList<string>? Napomene = null,
+    IReadOnlyList<OpisTabele>? Tabele = null);
 
 /// Tanak sloj oko GrainCompilerPipeline-a: napravi bazu od korisnikove šeme, pozove Compile i rezultat
 /// prepiše u oblik koji app.js ume da nacrta. Ovde nema nikakvog zaključivanja.
 public static class Analiza
 {
     private const int NajviseRedova = 100;
-    private static readonly TimeSpan Rok = TimeSpan.FromSeconds(10);
 
-    public static Odgovor Pokreni(string sema, string sql, bool traziKljuceve)
+    public static Odgovor Pokreni(string tabele, string podaci, string sql, bool traziKljuceve)
     {
         if (string.IsNullOrWhiteSpace(sql))
-            return new Odgovor(new Greska("Parser", "Upit je prazan."));
+            return new Odgovor(new Greska("neispravno", "Upit je prazan", "Upiši SELECT upit ili izaberi primer."));
 
-        // Svaki zahtev dobija svoju praznu bazu u memoriji.
-        using var veza = new SqliteConnection("Data Source=:memory:");
-        veza.Open();
-        Ogranici(veza);
-
+        using var veza = Baza.Otvori();
+        if (Baza.Popuni(veza, tabele, podaci) is { } greska) return new Odgovor(greska);
         try
         {
-            Izvrsi(veza, sema);
-        }
-        catch (SqliteException e)
-        {
-            return new Odgovor(new Greska("Šema", e.Message));
-        }
-
-        try
-        {
-            var pipeline = new GrainCompilerPipeline(new PipelineOptions { DiscoverKeys = traziKljuceve });
-            var rezultat = pipeline.Compile(veza, sql);
-
-            if (rezultat.Error is not null)
-            {
-                var faza = rezultat.Status == CompileStatus.Unsupported ? "Van podržanog dela" : "Upit nije ispravan";
-                return new Odgovor(new Greska(faza, rezultat.Error));
-            }
-
-            var izabrana = rezultat.Chosen;
-            return new Odgovor(
-                Greska: null,
-                Presude: rezultat.Verdicts.Select(Prikazi).ToList(),
-                Blokovi: rezultat.Blocks.Select(Prikazi).ToList(),
-                Rezultat: Procitaj(veza, sql),
-                Izabrana: izabrana is null ? null : Prikazi(izabrana),
-                IspravljenRezultat: izabrana is null ? null : Procitaj(veza, izabrana.Candidate.Sql),
-                Popravke: rezultat.Candidates.Select(Prikazi).ToList(),
-                Kontraprimer: rezultat.OriginalCheck?.Counterexample is { } k
-                    ? new Kontraprimer(k.Data, k.Expected.ToString(), k.Actual.ToString())
-                    : null,
-                Kljucevi: rezultat.KeySuggestions.Select(Prikazi).ToList(),
-                Napomene: rezultat.LossNotes.Select(Prikazi).ToList());
+            var opis = Baza.Opisi(veza);
+            return Analiziraj(veza, sql, traziKljuceve) with { Tabele = opis };
         }
         catch (SqliteException e) when (e.SqliteErrorCode == SQLITE_INTERRUPT)
         {
-            return new Odgovor(new Greska("Izvršavanje", $"Prekinuto posle {Rok.TotalSeconds} s. Podaci su verovatno preveliki za demo."));
+            return new Odgovor(Baza.Prekinuto());
         }
     }
 
-    // Šemu piše korisnik, pa zabranjujemo pristup drugim fajlovima i prekidamo predug rad.
-    private static void Ogranici(SqliteConnection veza)
+    private static Odgovor Analiziraj(SqliteConnection veza, string sql, bool traziKljuceve)
     {
-        sqlite3_limit(veza.Handle, SQLITE_LIMIT_ATTACHED, 0);
-        var kraj = DateTime.UtcNow + Rok;
-        sqlite3_progress_handler(veza.Handle, 10_000, _ => DateTime.UtcNow > kraj ? 1 : 0, null);
+        var pipeline = new GrainCompilerPipeline(new PipelineOptions { DiscoverKeys = traziKljuceve });
+        var rezultat = pipeline.Compile(veza, sql);
+
+        if (rezultat.Error is not null)
+        {
+            return new Odgovor(rezultat.Status == CompileStatus.Unsupported
+                ? new Greska("nepodrzano", "Ovaj upit još nije podržan", rezultat.Error)
+                : new Greska("neispravno", "Upit nije ispravan", rezultat.Error));
+        }
+
+        var izabrana = rezultat.Chosen;
+        return new Odgovor(
+            Greska: null,
+            Presude: rezultat.Verdicts.Select(p => Prikazi(p, veza, rezultat.Blocks, sql)).ToList(),
+            Blokovi: rezultat.Blocks.Select(Prikazi).ToList(),
+            Rezultat: Procitaj(veza, sql),
+            Izabrana: izabrana is null ? null : Prikazi(izabrana),
+            IspravljenRezultat: izabrana is null ? null : Procitaj(veza, izabrana.Candidate.Sql),
+            Popravke: rezultat.Candidates.Select(Prikazi).ToList(),
+            Kontraprimer: rezultat.OriginalCheck?.Counterexample is { } k
+                ? new Kontraprimer(k.Data, k.Expected.ToString(), k.Actual.ToString())
+                : null,
+            Kljucevi: rezultat.KeySuggestions.Select(Prikazi).ToList(),
+            Napomene: rezultat.LossNotes.Select(Prikazi).ToList());
     }
 
     private static Blok Prikazi(AnalyzedBlock b) => new(
@@ -103,14 +98,28 @@ public static class Analiza
             : "ključ: " + string.Join(" ili ", b.Output.Keys.Select(k => string.Join(", ", k.Columns))),
         PlanUStablo(b.Plan));
 
-    private static Presuda Prikazi(AggregateVerdict p) => new(
-        SqlWriter.Aggregate(p.Aggregate),
-        p.Block,
-        p.Kind.ToString(),
-        p.Explanation,
-        p.Steps.Select(s => $"{s.Alias} je određena ključem ({string.Join(", ", s.Key.Columns)}). {string.Join("; ", s.Because)}").ToList(),
-        p.Assumptions.Select(s => $"({string.Join(", ", s.Key.Columns)}) je jedinstveno u {s.Alias} " +
-                                  (s.Key.Evidence == EvidenceLevel.Observed ? "[viđeno u podacima]" : "[tvrdi korisnik]")).ToList());
+    private static Presuda Prikazi(AggregateVerdict p, SqliteConnection veza, IReadOnlyList<AnalyzedBlock> blokovi, string sql)
+    {
+        var (trag, razlog) = PratilacRedova.Prati(veza, blokovi, p);
+        return new Presuda(
+            // SqlWriter račun uvek stavlja u zagrade, a ovde već stoji unutar zagrada funkcije: SUM((a * b)) → SUM(a * b).
+            p.Aggregate.Argument is Arithmetic racun ? SqlWriter.AggregateOver(p.Aggregate, SqlWriter.Expr(racun)[1..^1]) : SqlWriter.Aggregate(p.Aggregate),
+            p.Block,
+            p.Kind.ToString(),
+            p.Explanation,
+            p.Steps.Select(s => $"{s.Alias} je određena ključem ({string.Join(", ", s.Key.Columns)}). {string.Join("; ", s.Because)}").ToList(),
+            p.Assumptions.Select(s => $"({string.Join(", ", s.Key.Columns)}) je jedinstveno u {s.Alias} " +
+                                      (s.Key.Evidence == EvidenceLevel.Observed ? "[viđeno u podacima]" : "[tvrdi korisnik]")).ToList(),
+            p.Aggregate.Kind switch
+            {
+                AggregateKind.CountStar or AggregateKind.CountExpr or AggregateKind.CountDistinct => "COUNT",
+                AggregateKind.Avg or AggregateKind.AvgDistinct => "AVG",
+                _ => p.Aggregate.Kind.ToString().ToUpperInvariant()
+            },
+            trag,
+            razlog,
+            p.MultipliedBy.Select(alias => OznakaUSqlu.Spoj(sql, alias)).OfType<Raspon>().ToList());
+    }
 
     private static string Prikazi(KeySuggestion s)
     {
@@ -148,14 +157,7 @@ public static class Analiza
     private static string Lista(IReadOnlyList<Expr> izrazi) =>
         izrazi.Count == 0 ? "nema" : string.Join(", ", izrazi.Select(SqlWriter.Expr));
 
-    private static void Izvrsi(SqliteConnection veza, string sql)
-    {
-        using var komanda = veza.CreateCommand();
-        komanda.CommandText = sql;
-        komanda.ExecuteNonQuery();
-    }
-
-    private static Tabela Procitaj(SqliteConnection veza, string sql)
+    public static Tabela Procitaj(SqliteConnection veza, string sql)
     {
         using var komanda = veza.CreateCommand();
         komanda.CommandText = sql;
