@@ -1,4 +1,5 @@
 # GrainCompiler
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25854089.svg)](https://doi.org/10.5281/zenodo.25854089)
 
 GrainCompiler čita SQL upit i proverava da li `JOIN` umnožava redove koje agregat sabira. Ako umnožava, pokazuje podatke na kojima se greška vidi i predlaže ispravljen upit.
 
